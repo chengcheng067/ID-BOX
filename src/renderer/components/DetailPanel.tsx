@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { DROP_CLAIM_ATTR, DROP_CLAIM_ID_ATTR } from '../logic/dropRoute'
 import { useVault } from '../store'
 import { KIND_LABEL, KIND_GROUP_MEMBERS } from '../../shared/classify'
 import { UNCLASSIFIED, styleListOf } from '../../shared/taxonomy'
@@ -17,6 +18,7 @@ import {
   firstImageFileOfDataTransfer
 } from '../logic/coverImage'
 import { isDeletedAsset, trashNoticeText } from '../logic/trashView'
+import { reclassifyBlockedReason } from '../logic/reclassify'
 import { undoGraceHint, undoGraceSuffix } from '../logic/graceText'
 import { DEFAULT_UNDO_GRACE_MS } from '../../shared/undoGrace'
 import { EMPTY_ALIASES, aliasIndexOf, resolveAssetDisplayName } from '../logic/aliasIndex'
@@ -199,6 +201,7 @@ export function DetailPanel() {
   const select = useVault((s) => s.select)
   const requestDelete = useVault((s) => s.requestDelete)
   const openCategoryPicker = useVault((s) => s.openCategoryPicker)
+  const openReclassify = useVault((s) => s.openReclassify)
   const renameAsset = useVault((s) => s.renameAsset)
   const updateAsset = useVault((s) => s.updateAsset)
   // C 线「最近删除」：软删态下的还原 / 彻底删除
@@ -359,6 +362,22 @@ export function DetailPanel() {
    * ② 「打开所在文件夹」指向的旧目录已不存在 → 换成「还原 / 彻底删除」两个动作。
    */
   const deleted = isDeletedAsset(asset)
+  /**
+   * 「重新归类为…」的 ids 与可用性（2026-12-03 P1）。
+   *
+   * - 多选（且当前资产确实在选中集里）→ 整批，与资产网格右键同一口径（`planReclassify`
+   *   本来就收数组，store 侧会按解析出的目标 kind 再分组）；
+   * - 其余情况 → 只改当前这条。
+   * - 可用性用**共用判据** `reclassifyBlockedReason`：回收站条目与网格那边一样是
+   *   「请先还原」，不在第二个入口重写条件。
+   */
+  const reclassifyIds =
+    selectedIds.length > 1 && selectedIds.includes(asset.id) ? selectedIds : [asset.id]
+  const reclassifyBlocked = reclassifyBlockedReason(
+    reclassifyIds
+      .map((id) => assets.find((a) => a.id === id))
+      .filter((a): a is (typeof assets)[number] => a !== undefined)
+  )
   const deletedNotice = deleted ? trashNoticeText(asset.deletedAt, trashRetention) : null
   /**
    * 知末 ID（docs/24 §3.2 + 0.6.3）：**优先用落库的 `asset.zhimoId`**，为空再按资产名解析。
@@ -468,6 +487,11 @@ export function DetailPanel() {
           }}
           onDragLeave={() => setCoverDragOver(false)}
           onDrop={onCoverDrop}
+          /* 已占用落点（2026-12-02 拖放路由）：封面区"拖图 = 设封面"是既有语义。
+             局部 stopPropagation 之外再声明 claim，是为了**即使将来有人删掉那几个
+             stopPropagation**，全局分派器也会 fail-closed（降级成"没反应"），
+             而不是把"设封面"变成"导入素材库"。 */
+          {...{ [DROP_CLAIM_ATTR]: "local", [DROP_CLAIM_ID_ATTR]: "cover" }}
           title="可以把一张图片拖到这里直接设为封面"
         >
           {coverSrc ? (
@@ -766,6 +790,27 @@ export function DetailPanel() {
               未分类：点击任意一行即可指派（先选一级，再选二级）。
             </p>
           ) : null}
+          {/* 「重新归类为…」（2026-12-03 补齐 P1）：**贴着分类块**放，同一区域同一层级 ——
+              两者是兄弟动作（「指派分类」改大类内部的一级/二级，「重新归类」改大类本身、
+              会跨板块搬目录），离远了用户会以为是两件无关的事。
+              与资产网格右键共用 `openReclassify` + 同一个确认弹窗，这里只负责给 ids：
+              - 单选 = 当前资产；
+              - 多选（且当前资产在选中集里）= 整批（`planReclassify` 本来就收数组，
+                网格那边也是这个口径）；
+              - 软删态置灰 + 与网格同一句「请先还原」（判据共用 `reclassifyBlockedReason`）。 */}
+          <button
+            type="button"
+            className={`mt-1.5 text-[11px] transition-colors ${
+              reclassifyBlocked === null
+                ? 'text-accent hover:underline'
+                : 'cursor-not-allowed text-muted'
+            }`}
+            disabled={reclassifyBlocked !== null}
+            title={reclassifyBlocked ?? '改大类（会跨板块搬目录；分类可能需要重选）'}
+            onClick={() => openReclassify(reclassifyIds)}
+          >
+            重新归类为…
+          </button>
         </div>
 
         {/* 风格（受控词表多选，与自由 tags 分离；06 §4.4-①）

@@ -22,6 +22,10 @@
  *    清空**（旧 `drainNoticeQueue()` 在 `shift()` 返回 undefined 时直接 return、从不清
  *    最后一条 —— 那是「两套消失机制互不感知」的另一半根因，本模块一并修掉）。
  *
+ * 5. **级别（2026-12-03）**：每条带 `level: 'info' | 'error'`，跟着记录 / 队列条目走，
+ *    由 `store.noticeLevel` 交给视图换图标与文字色。它与生命周期**完全正交**：id、到期时间、
+ *    队列、撤销条都不读它（撤销条是另一套状态机）。
+ *
  * ## 为什么全部做成纯函数 / 依赖注入
  * 本项目 vitest 是 `environment: 'node'`、**没有 jsdom**，组件生命周期测不了。所以时钟 /
  * 计时器 / 状态写回全部注入，运行时可在 node 里用假时钟确定性地推进；
@@ -39,6 +43,21 @@
 export const NOTICE_SHOW_MS = 3000
 
 /**
+ * 提示级别（2026-12-03 用户实测提出）。
+ *
+ * 用户原话：「如果这个是失败了的话，是不是前面应该是叉叉呀？」—— 上一版气泡只有一种形态
+ * （绿圆勾 + 结果文字），于是出现「✅ 写入系统剪贴板失败」这种自相矛盾的组合。
+ *
+ * 判据只有一条：**这条提示出现时，用户的操作有没有生效**。
+ * - `info`  = 操作已生效（已复制 / 已重命名 / 已移入回收站…）；
+ * - `error` = 操作没生效（写入剪贴板失败 / 新建文件夹失败 / 粘贴失败…）。
+ *
+ * ⚠️ 只影响**图标与文字色**，与 notice 的生命周期（id / expiresAt / 队列 / 撤销条）无关 ——
+ * 撤销条是独立状态机，不读这个字段（`NoticeToast` 里两个撤销区块一个字没动）。
+ */
+export type NoticeLevel = 'info' | 'error'
+
+/**
  * notice 的到期元数据（存进 store 的 `noticeMeta`）。
  * 视图**不读**它 —— 存在它只为把「到期清理」责任从组件搬到状态层。
  */
@@ -54,6 +73,11 @@ export interface NoticeRecord {
   readonly text: string
   readonly id: number
   readonly expiresAt: number
+  /**
+   * 展示级别。**必须跟着记录走**：只有文案写进 store、级别留在模块里，
+   * 会在"下一条提示"时残留上一条的值（红叉配成功文案）。
+   */
+  readonly level: NoticeLevel
 }
 
 /** 状态层只认这一种结构：null = 当前没有 notice */
@@ -75,11 +99,23 @@ export function makeNotice(
   text: string,
   id: number,
   now: number,
-  durationMs: number = NOTICE_SHOW_MS
+  durationMs: number = NOTICE_SHOW_MS,
+  level: NoticeLevel = 'info'
 ): NoticeRecord {
   const t = Number.isFinite(now) ? now : 0
   const ms = Number.isFinite(durationMs) ? Math.max(0, durationMs) : NOTICE_SHOW_MS
-  return { text, id, expiresAt: t + ms }
+  return { text, id, expiresAt: t + ms, level: level === 'error' ? 'error' : 'info' }
+}
+
+/**
+ * 结构化 state 的级别（`null` = 没有提示 → 回落 `info`）。
+ *
+ * 单独一个函数、不改 `splitNotice` 的返回形状：`splitNotice` 是「state → store 两个字段」
+ * 的既有出口，签名被 `tests/noticeLifecycle.test.ts` 的往返用例钉着；级别是第三个字段，
+ * 由 `store.ts` 的 `emitNoticeState()` 一起写回。
+ */
+export function noticeLevelOf(state: NoticeState): NoticeLevel {
+  return state === null ? 'info' : state.level
 }
 
 /** 是否已经到绝对到期时间（渲染兜底 / 超时回调共用同一判据）。 */
@@ -108,10 +144,17 @@ export function shouldClearOnDismiss(state: NoticeState, id: number): boolean {
   return state.id === id
 }
 
-/** store 的「文案 + 元数据」→ 结构化 state（缺任一段都视作没有 notice）。 */
-export function toNoticeState(text: string | null, meta: NoticeMeta | null): NoticeState {
+/**
+ * store 的「文案 + 元数据」→ 结构化 state（缺任一段都视作没有 notice）。
+ * `level` 缺省 `info`：视图侧目前只用它做空值守卫（`dismissNotice`），不影响关闭判据。
+ */
+export function toNoticeState(
+  text: string | null,
+  meta: NoticeMeta | null,
+  level: NoticeLevel = 'info'
+): NoticeState {
   if (text === null || meta === null) return null
-  return { text, id: meta.id, expiresAt: meta.expiresAt }
+  return { text, id: meta.id, expiresAt: meta.expiresAt, level }
 }
 
 /** 结构化 state → store 的「文案 + 元数据」（状态层写回 store 的唯一出口）。 */
@@ -120,11 +163,24 @@ export function splitNotice(state: NoticeState): { text: string | null; meta: No
   return { text: state.text, meta: { id: state.id, expiresAt: state.expiresAt } }
 }
 
+/**
+ * 队列条目：文案 + 级别一起排。
+ *
+ * 为什么不是 `string[]`：一批里可能既有 info（已跳过 N 个重复）又有 error（覆盖失败），
+ * 级别必须跟着**那一条**走，否则排队展示时会互相串色。
+ */
+export interface NoticeQueueEntry {
+  readonly text: string
+  readonly level: NoticeLevel
+}
+
 /** 队列：取出下一条（纯函数，不改原数组）。空队列返回 null。 */
-export function shiftQueue(queue: readonly string[]): { text: string; rest: string[] } | null {
+export function shiftQueue(
+  queue: readonly NoticeQueueEntry[]
+): { text: string; level: NoticeLevel; rest: NoticeQueueEntry[] } | null {
   const first = queue[0]
   if (first === undefined) return null
-  return { text: first, rest: queue.slice(1) }
+  return { text: first.text, level: first.level, rest: queue.slice(1) }
 }
 
 /**
@@ -171,10 +227,13 @@ export interface NoticeRuntimeDeps {
 
 /** 状态层 notice 生命周期运行时（模块作用域单例，不属于任何组件）。 */
 export interface NoticeRuntime {
-  /** 统一入口：立即显示一条提示（覆盖当前、保留队列） */
-  show(text: string): NoticeState
-  /** 队列链路：依次展示、互不吞并（每条 durationMs） */
-  enqueue(text: string): NoticeState
+  /**
+   * 统一入口：立即显示一条提示（覆盖当前、保留队列）。
+   * `level` 不传 = `info`（存量 ~30 处调用行为不变）。
+   */
+  show(text: string, level?: NoticeLevel): NoticeState
+  /** 队列链路：依次展示、互不吞并（每条 durationMs，级别跟着自己那条走） */
+  enqueue(text: string, level?: NoticeLevel): NoticeState
   /** 手动关闭当前提示（气泡 ✕）；按 id 校验，随后续排队列 */
   dismiss(): NoticeState
   /**
@@ -203,7 +262,7 @@ export function createNoticeRuntime(deps: NoticeRuntimeDeps): NoticeRuntime {
   const duration = deps.durationMs ?? NOTICE_SHOW_MS
   let state: NoticeState = null
   let lastId = 0
-  let queue: readonly string[] = []
+  let queue: readonly NoticeQueueEntry[] = []
   let timer: NoticeTimerHandle | null = null
 
   const cancelTimer = (): void => {
@@ -229,9 +288,9 @@ export function createNoticeRuntime(deps: NoticeRuntimeDeps): NoticeRuntime {
     }, delay)
   }
 
-  const showInternal = (text: string): NoticeState => {
+  const showInternal = (text: string, level: NoticeLevel = 'info'): NoticeState => {
     lastId = nextNoticeId(lastId)
-    const record = makeNotice(text, lastId, deps.now(), duration)
+    const record = makeNotice(text, lastId, deps.now(), duration, level)
     publish(record)
     arm(record)
     return state
@@ -243,7 +302,7 @@ export function createNoticeRuntime(deps: NoticeRuntimeDeps): NoticeRuntime {
     const next = shiftQueue(queue)
     if (next === null) return
     queue = next.rest
-    showInternal(next.text)
+    showInternal(next.text, next.level)
   }
 
   const clearCurrent = (): void => {
@@ -252,11 +311,11 @@ export function createNoticeRuntime(deps: NoticeRuntimeDeps): NoticeRuntime {
   }
 
   const api: NoticeRuntime = {
-    show(text) {
-      return showInternal(text)
+    show(text, level = 'info') {
+      return showInternal(text, level)
     },
-    enqueue(text) {
-      queue = [...queue, text]
+    enqueue(text, level = 'info') {
+      queue = [...queue, { text, level }]
       drainQueue()
       return state
     },
@@ -281,7 +340,9 @@ export function createNoticeRuntime(deps: NoticeRuntimeDeps): NoticeRuntime {
       if (state !== null && state.text === text) return state
       // 裸 set({ notice }) / useVault.setState({ notice })：当作一次全新的 show，
       // 换新 id + 新 timer；**保留队列**，让批次汇总仍能依次展示、互不吞并。
-      return showInternal(text)
+      // 级别一律 `info`：裸写没有级别可言（~90 处存量调用行为不变），且必须**覆盖**上一条
+      // 的级别 —— 否则「上一条是 error」会让这条成功文案继续挂红叉。
+      return showInternal(text, 'info')
     },
     fireTimeout(id) {
       if (!shouldClearOnTimeout(state, id, deps.now())) return state

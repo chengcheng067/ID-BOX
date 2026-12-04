@@ -23,6 +23,7 @@ import { DEFAULT_UNDO_GRACE_MS, normalizeUndoGraceMs } from '../shared/undoGrace
 import { normalizeCustomTaxonomy } from '../shared/customTaxonomy'
 import { normalizeProjectTemplates } from '../shared/projectTemplate'
 import { normalizePinnedViewPrefsMap } from '../shared/pinnedViewPrefs'
+import { clampPinnedListNameWidth } from '../shared/listNameWidth'
 import { normalizeHomeFolderOrder } from '../shared/homeFolderOrder'
 import { HEX_PATTERN, clampDimAlpha, clampWaveHeight, validHexOrNull } from '../shared/homeTide'
 import type { HomePinnedFolder } from '../shared/types'
@@ -308,6 +309,14 @@ export const SettingsSchema = z.object({
    * 单项降级不拖垮整份 settings.json。
    */
   pinnedViewPrefs: z.unknown().optional(),
+  /**
+   * 钉选浏览器列表视图的名称列宽（2026-12-01 用户需求：列宽可拖动并记住）。
+   * 同上：schema 放行任意形状，归一化在 `clampPinnedListNameWidth` 收口
+   * （非数字回落 360 / 超界夹到 220–900），单项降级不拖垮整份 settings.json。
+   * ⚠️ 这里**不能**写 `z.number()`：一个手改出来的字符串会让整份 `safeParse` 失败，
+   * 连 `libraryDir` 一起丢（库会"消失"，本仓库在 gridDensity / trashRetention 都踩过）。
+   */
+  pinnedListNameWidth: z.unknown().optional(),
   /**
    * 文件夹底纹映射（F-3，docs/60 §6.3）。同上：归一化在 `normalizeHomeFolderWallpaper`
    * 收口（未知命名空间键丢弃 / 空 fileName 丢弃 / 键数封顶）。
@@ -680,6 +689,10 @@ export function migrateSettings(raw: RawSettings): Settings {
     projectTemplates: normalizeProjectTemplates(raw.projectTemplates),
     homePinnedFolders: normalizeHomePinnedFolders(raw.homePinnedFolders),
     pinnedViewPrefs: normalizePinnedViewPrefsMap(raw.pinnedViewPrefs),
+    // 列表名称列宽（2026-12-01）：旧档缺键 → 360 = 与改造后首次进入完全一致。
+    // 只回落这一个数字，其它设置一个都不动（`.optional()` 缺键产出 undefined，
+    // 直接展开会覆盖 DEFAULT_SETTINGS，所以必须在这里显式收口）。
+    pinnedListNameWidth: clampPinnedListNameWidth(raw.pinnedListNameWidth),
     homeFolderWallpaper: normalizeHomeFolderWallpaper(raw.homeFolderWallpaper),
     // 拖动排序（2026-11-25）：旧档缺键 → 空表 = 默认排布，升级零迁移。
     homeFolderOrder: normalizeHomeFolderOrder(raw.homeFolderOrder),
@@ -824,6 +837,9 @@ export function normalizeSettings(s: Partial<Settings>): Settings {
   // 视图 / 排序记忆（2026-11-25）：写档前再收口一次（与读档同一口径；
   // 渲染层 patch 也可能带脏值进来）。脏值只丢那一条，不拖垮整份 settings.json。
   merged.pinnedViewPrefs = normalizePinnedViewPrefsMap(merged.pinnedViewPrefs)
+  // 列表名称列宽（2026-12-01）：写档前再收口一次（与读档同一口径；渲染层拖动结束
+  // 会带一个新数字进来，手改档写出的字符串 / 超界值都在这里夹回 220–900 或回落 360）。
+  merged.pinnedListNameWidth = clampPinnedListNameWidth(merged.pinnedListNameWidth)
   merged.homeFolderWallpaper = normalizeHomeFolderWallpaper(merged.homeFolderWallpaper)
   // 拖动排序（2026-11-25）：写档前再收口一次（与读档同一口径；渲染层 patch 也可能带脏值）。
   merged.homeFolderOrder = normalizeHomeFolderOrder(merged.homeFolderOrder)

@@ -1,0 +1,270 @@
+/**
+ * 标签栏里 Tailwind 表达不了的事（docs/67 §1.5 + 2026-12-04 两轮视觉返工）：
+ * ① 隐藏横向滚动条（保留滚动能力）；② 关闭按钮的**恒定占位**（opacity 切换，
+ *   不用 display —— 否则激活切换时整排标签横跳）；
+ * ③ **卡片化**（用户反馈「标签栏与头卡割裂」）：标签栏不再是通栏直角条，
+ *    browse 态与下方浏览器头卡（`.pinned-browser-head`）合并成**一张卡** ——
+ *    同 `mx-5 mt-4`、同底色（color-mix --bg-canvas 80%）与白 10% 描边、只留上圆角；
+ *    头卡改 `mt-0` 只留下圆角，头卡自己的上边框自然成为标签区与导航区的分隔线。
+ *    home 态无浏览器在下方 → 四角全圆角独立浮岛，标签区 opacity-80 层次保留。
+ * ④ **液态玻璃泡泡**（用户点名"激活标签对比度太高"）：激活标签 = 悬浮胶囊 +
+ *    backdrop-filter blur —— 豁免声明见 `.ptab-active` 段头注（全仓第三处）。
+ *    2px accent 顶条已退役（胶囊形态下贴不到卡顶），换左圆点 + 文字 accent。
+ */
+
+/* ── home 态：独立浮岛（四角全圆角；无头卡在下方，无需拆角） ───────────── */
+.ptabs {
+  margin: 0 20px;
+  background: color-mix(in srgb, var(--bg-canvas) 80%, transparent);
+  border: 1px solid color-mix(in srgb, #ffffff 10%, transparent);
+  border-radius: var(--radius-modal);
+}
+
+/* ── browse 态：一张卡的上半 —— 只留上圆角、去底边（分隔线由头卡的上边框出） ── */
+.ptabs[data-view='browse'] {
+  margin-top: 16px; /* mt-4，与头卡（mt-0）拼成一张卡 */
+  border-radius: var(--radius-modal) var(--radius-modal) 0 0;
+  border-bottom: none;
+}
+
+.ptabs[data-view='home'] .ptabs-scroll {
+  opacity: 0.8;
+}
+
+.ptabs[data-view='home'] .ptabs-scroll:hover {
+  opacity: 1;
+}
+
+/* 横向可滚、滚动条不可见（Tailwind 无内置类） */
+.ptabs-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  /*
+   * 阴影裁切补偿（2026-12-04 用户反馈"左右硬边"）：overflow-x:auto ⇒ overflow-y
+   * 同样被裁 —— 激活胶囊的外投影（大层 28px blur）超出容器内边界就被切成
+   * 垂直硬线（第一个标签距容器边只有根节点 px-2 的 8px，最扎眼）。
+   * 标准手法：内边距给阴影留绘制余量 + 负 margin 原样抵消 —— 布局零位移
+   * （行高 36px 视觉不变），`+` 按钮在滚动区外不受影响。
+   * 已知物理边界：横向滚动到最右端时阴影仍会贴容器右缘被裁，余量内可接受。
+   */
+  padding: 6px 12px;
+  margin: -6px -12px;
+}
+
+.ptabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/*
+ * 标签：非激活 text-secondary 无底；激活 = **液态玻璃泡泡**（2026-12-04 用户点名）。
+ *
+ * ⚠️ backdrop-filter **豁免声明（全仓第三处，前两处 = glass-folder.css / Quick Look
+ * .ql-scrim）**：仓库纪律是禁玻璃拟态（见 pinned-browser.css 头注），但用户 2026-12-04
+ * 验收时**点名要求**"激活标签做成磨砂玻璃泡泡"，与 glass-folder 同属用户明确豁免。
+ * 约束：只作用于 `.ptab-active` 这一个小元素（约 180×28px），全窗最多 10 个标签
+ * （MAX_PINNED_TABS），同时最多 1 个激活 —— 性能无虞。其余元素仍一律禁用。
+ *
+ * 形状：悬浮胶囊（rounded-full 由 TSX 出），28px 条目在 36px 行内垂直居中、
+ * 上下各留 4px 空隙 —— 泡泡的悬浮感来自与卡片顶边的脱离。
+ * 材质：半透白填充 + 白 20% 描边（泡泡壁）+ 极轻投影 + blur(12px) saturate(1.2)。
+ * 激活指示：文字 accent 色 + 左侧 4px accent 圆点（.ptab-dot）—— 2px 顶条在
+ * 胶囊形态下贴不到卡顶，已随胶囊形态退役。
+ */
+
+.ptab {
+  position: relative;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.ptab:hover {
+  /* 极轻 hover：非激活标签不给色块，只提一点点亮度 */
+  background: color-mix(in srgb, #ffffff 8%, transparent);
+}
+
+/*
+ * 液态玻璃水珠（激活，2026-12-04 第三轮：用户弹窗确认方向 =「玻璃折射感」，
+ * 不是半透明色块）—— 参考件 Uiverse shokat_2650（MIT）的手法按 28px 小胶囊重配比。
+ *
+ * 核心认知：玻璃感 = **不均匀的光分布**（顶部亮、底部暗、内部有光带），不是均匀
+ * 半透明。配方三件：
+ * ① 填充 = 斜向渐变（-75deg，中间亮两边暗，弧面反光），均匀 color-mix 已废；
+ * ② 立体光影 inset 三件套：顶部内暗（上缘厚度）/ 底部内亮（下缘反光，水珠感
+ *    的关键层）/ 内圈弥散光；
+ * ③ 外投影三层 = **过渡半径优先**（附加要求：边缘必须是连续灰度坡）—— 贴身层
+ *    1px 不动，中层/大层 blur 拉大（12px / 28px 级别）、alpha 压低（≤0.05），
+ *    阴影从泡边向外连续渐变，绝不"先浓后断"或贴边成暗环。三层 blur 若都太小，
+ *    叠加峰值会集中在边缘 1px 处 = 一圈硬晕；宁可大层更大更淡。
+ * ④ 静态反光带（.ptab-active::after）：白渐变横带 + mix-blend-mode: screen，
+ *    摆在 25% 高度不做动画 —— 玻璃质感最有效的一条暗示。
+ * 外描边已整体去掉（光影三件套勾出体积后，外描边反而像"贴纸边"；描边+inset 叠
+ * alpha 偏高还会在边缘 1px 出锯齿感，一并规避）。inset 层 blur 均 ≥1px。
+ * backdrop-filter 豁免声明见上文头注（全仓第三处，只作用于本元素）。
+ * 验收口径：放大 200% 看，泡边缘 → 阴影 → 壁纸 = 连续灰度坡，无可辨的"圈"。
+ *
+ * 豁免范围补充：`.ptabs-homebtn`（回首页按钮）与 .ptab-active 同批豁免 ——
+ * 同一次用户点名（"标签栏做玻璃质感"的延续要求），同口径约束（小元素、数量恒定）。
+ */
+.ptab-active {
+  position: relative;
+  background: linear-gradient(
+    -75deg,
+    rgba(255, 255, 255, 0.1),
+    rgba(255, 255, 255, 0.34),
+    rgba(255, 255, 255, 0.1)
+  );
+  /* 外描边已去：外投影（收敛版，阴影整体往泡身收）+ inset 三件套负责勾体积 */
+  box-shadow:
+    inset 0 1px 1px rgba(0, 0, 0, 0.06),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.45),
+    inset 0 0 1px 2px rgba(255, 255, 255, 0.15),
+    0 1px 1px rgba(0, 0, 0, 0.04),
+    0 3px 8px rgba(0, 0, 0, 0.04),
+    0 8px 18px rgba(0, 0, 0, 0.03);
+  backdrop-filter: blur(12px) saturate(1.2);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2);
+}
+
+/* 静态反光带：白渐变横带，screen 混合让亮部"叠"进玻璃里。
+   摆在 25% 高度（上三分之一反光最像弧面），不做动画。border-radius 继承胶囊。
+   2026-12-04 微调轮：峰值 0.42→0.55、带高 34%→38% —— 高光更亮更显。 */
+.ptab-active::after {
+  content: '';
+  position: absolute;
+  left: 10%;
+  right: 10%;
+  top: 25%;
+  height: 38%;
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.36) 45%,
+    rgba(255, 255, 255, 0.55) 50%,
+    rgba(255, 255, 255, 0.36) 55%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  mix-blend-mode: screen;
+  pointer-events: none;
+}
+
+/* 深色主题：填充压暗、inset 亮暗层**方向相反**（顶部内亮 = 暗环境里光从上来），
+   底部内暗；外投影同比例收敛（阴影往泡身收），只比浅色深一档。 */
+[data-theme='dark'] .ptab-active {
+  background: linear-gradient(
+    -75deg,
+    rgba(255, 255, 255, 0.04),
+    rgba(255, 255, 255, 0.14),
+    rgba(255, 255, 255, 0.04)
+  );
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.14),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.4),
+    inset 0 0 1px 2px rgba(255, 255, 255, 0.08),
+    0 1px 1px rgba(0, 0, 0, 0.1),
+    0 3px 8px rgba(0, 0, 0, 0.12),
+    0 8px 18px rgba(0, 0, 0, 0.1);
+}
+
+[data-theme='dark'] .ptab-active::after {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.14) 45%,
+    rgba(255, 255, 255, 0.22) 50%,
+    rgba(255, 255, 255, 0.14) 55%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+
+/* 激活圆点：恒定占位（visibility 而非 display，与关闭按钮同一套纪律） */
+.ptab-dot {
+  visibility: hidden;
+}
+
+.ptab-active .ptab-dot {
+  visibility: visible;
+}
+
+.ptab:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/*
+ * 回首页按钮 = 液态玻璃气泡（2026-12-04 用户点名，与激活标签同批豁免）。
+ * 同胶囊形状 + 同渐变/inset 配方，但**整体更透更轻**（浅色 0.06/0.21/0.06，
+ * 深色 0.03/0.095/0.03——峰值均低于 .ptab-active 的 0.34 与 0.14，层次差不变）；
+ * 它不是激活态指示：无圆点、文字不 accent，hover 只提一点亮度。
+ * 外投影两层（随微调轮同步收敛：8px/18px 档）；backdrop-filter 同款 blur ——
+ * 豁免声明扩展覆盖本按钮（头注见 .ptab-active 段：同一次用户点名，同一个约束口径）。
+ * 首页与浏览两态该按钮都在标签栏最左，样式一致。
+ */
+.ptabs-homebtn {
+  background: linear-gradient(
+    -75deg,
+    rgba(255, 255, 255, 0.06),
+    rgba(255, 255, 255, 0.21),
+    rgba(255, 255, 255, 0.06)
+  );
+  box-shadow:
+    inset 0 1px 1px rgba(0, 0, 0, 0.04),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.25),
+    inset 0 0 1px 1px rgba(255, 255, 255, 0.08),
+    0 3px 8px rgba(0, 0, 0, 0.02),
+    0 8px 18px rgba(0, 0, 0, 0.02);
+  backdrop-filter: blur(12px) saturate(1.2);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2);
+}
+
+.ptabs-homebtn:hover {
+  background: linear-gradient(
+    -75deg,
+    rgba(255, 255, 255, 0.1),
+    rgba(255, 255, 255, 0.27),
+    rgba(255, 255, 255, 0.1)
+  );
+}
+
+[data-theme='dark'] .ptabs-homebtn {
+  background: linear-gradient(
+    -75deg,
+    rgba(255, 255, 255, 0.03),
+    rgba(255, 255, 255, 0.095),
+    rgba(255, 255, 255, 0.03)
+  );
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.08),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.25),
+    inset 0 0 1px 1px rgba(255, 255, 255, 0.04),
+    0 3px 8px rgba(0, 0, 0, 0.07),
+    0 8px 18px rgba(0, 0, 0, 0.07);
+}
+
+[data-theme='dark'] .ptabs-homebtn:hover {
+  background: linear-gradient(
+    -75deg,
+    rgba(255, 255, 255, 0.05),
+    rgba(255, 255, 255, 0.11),
+    rgba(255, 255, 255, 0.05)
+  );
+}
+
+/* 关闭按钮：视觉 14px、命中区 20×20；恒定占位 */
+.ptab-close {
+  opacity: 0;
+}
+
+.ptab-active .ptab-close,
+.ptab:hover .ptab-close,
+.ptab:focus-within .ptab-close,
+.ptab-close:focus-visible {
+  opacity: 1;
+}
+
+/* 窄窗口（<900px）退到 120px；w-[180px] min-w-[120px] max-w-[200px] 是兜底 */
+@media (max-width: 899px) {
+  .ptab {
+    width: 120px;
+  }
+}

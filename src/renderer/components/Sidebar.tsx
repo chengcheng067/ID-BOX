@@ -14,6 +14,8 @@ import { countLevel1, countLevel2, duplicatedLevel2Names } from '../logic/catego
 import { extraCopyCount, groupDuplicates } from '../logic/duplicates'
 import { allViewFilterPatch, isAllViewActive, nextExpandKind } from '../logic/filters'
 import { countDeletedAssets, isDeletedAsset } from '../logic/trashView'
+// 拖放落点声明（2026-12-02，docs/64 §2.2 R7）：只声明身份，不改既有 drop 语义
+import { DROP_ZONE_ATTR } from '../logic/dropRoute'
 import { countPendingReview } from '../logic/reviewFlow'
 import { StarIcon } from './MarkControls'
 import {
@@ -869,7 +871,13 @@ export function Sidebar({ onOpenSettings, collapsed = false }: SidebarProps) {
   })
 
   return (
-    <aside className={`sidebar-hook flex shrink-0 flex-col bg-sidebar${collapsed ? ' is-collapsed' : ''}`}>
+    <aside
+      className={`sidebar-hook flex shrink-0 flex-col bg-sidebar${collapsed ? ' is-collapsed' : ''}`}
+      /* R7 落点（2026-12-02 拖放路由）：外部文件拖到这里仍是**导入**，不是改分类。
+         应用内归类的抓手走自定义 MIME，由各节点的既有 onDrop 处理并 stopPropagation，
+         两者靠 MIME 严格分流（本属性只声明身份，不改任何既有 drop 语义）。 */
+      {...{ [DROP_ZONE_ATTR]: 'sidebar' }}
+    >
       {/* 走查 v0.2.2 B6#37（灰阶按已拍板 B2#6：#6B7280 归 tertiary）：「本地素材库」小标题
           画布 2:33 是 #6B7280 = tertiary。其余组头保持 muted 待定。 */}
       <div className="sidebar-hook-head">本地素材库</div>

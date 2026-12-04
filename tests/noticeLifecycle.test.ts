@@ -185,7 +185,13 @@ describe('noticeLifecycle · 纯函数', () => {
 
   it('makeNotice 用绝对到期时间（now + durationMs），脏值不产生 NaN', () => {
     const a = makeNotice('已移入「最近删除」（左侧栏可还原）', 3, 10_000)
-    expect(a).toEqual({ text: '已移入「最近删除」（左侧栏可还原）', id: 3, expiresAt: 10_000 + NOTICE_SHOW_MS })
+    expect(a).toEqual({
+      text: '已移入「最近删除」（左侧栏可还原）',
+      id: 3,
+      expiresAt: 10_000 + NOTICE_SHOW_MS,
+      // 2026-12-03：记录带上级别，缺省 info
+      level: 'info'
+    })
     expect(makeNotice('x', 1, Number.NaN, -5).expiresAt).toBe(0)
     expect(makeNotice('x', 1, 100, Number.NaN).expiresAt).toBe(100 + NOTICE_SHOW_MS)
     // 2026-11-13 用户拍板：时长统一 3 秒（「它也就 3 秒钟就消失啊」）
@@ -224,9 +230,21 @@ describe('noticeLifecycle · 纯函数', () => {
 
   it('shiftQueue 空队列返回 null；非空返回首条与剩余（不改原数组）', () => {
     expect(shiftQueue([])).toBeNull()
-    const q = ['跳过', '覆盖', '杂质']
-    expect(shiftQueue(q)).toEqual({ text: '跳过', rest: ['覆盖', '杂质'] })
-    expect(q).toEqual(['跳过', '覆盖', '杂质'])
+    // 2026-12-03 起队列条目带 level（info / error 必须跟着自己那条走）
+    const q = [
+      { text: '跳过', level: 'info' as const },
+      { text: '覆盖', level: 'error' as const },
+      { text: '杂质', level: 'info' as const }
+    ]
+    expect(shiftQueue(q)).toEqual({
+      text: '跳过',
+      level: 'info',
+      rest: [
+        { text: '覆盖', level: 'error' },
+        { text: '杂质', level: 'info' }
+      ]
+    })
+    expect(q.map((e) => e.text)).toEqual(['跳过', '覆盖', '杂质'])
   })
 
   it('验收⑥：三类内容任一在即渲染；三者同时在也只渲一个气泡', () => {
@@ -442,11 +460,20 @@ describe('noticeLifecycle · 接线守卫', () => {
     // 旧正中央的两个分量必须彻底消失，否则气泡会回到 top-1/2。
     expect(code).not.toContain('top-1/2')
     expect(code).not.toContain('-translate-y-1/2')
-    expect(code).toContain('bottom-4')
-    expect(code).toContain('left-1/2')
-    expect(code).toContain('-translate-x-1/2')
-    expect(code).toContain('pointer-events-none')
+    // 2026-12-03：定位从"气泡自己 fixed"搬到 `BottomStack` 的堆叠列（`order=1` = 最贴底）。
+    // 口径没变（bottom-4 / 居中 / z-48），只是宿主换了 —— 所以断言也各归各位：
+    // 气泡这边只要求"投进堆叠列且不再自带 fixed 定位"。
+    expect(code).toContain('<BottomStackItem order={1}>')
+    expect(code).not.toContain('fixed bottom-4')
     expect(code).toContain('pointer-events-auto')
+    const stack = codeOnly(readSrc('src/renderer/components/BottomStack.tsx'))
+    // 2026-12-03：锚点从 `bottom-4` 改成 CSS 变量（状态胶囊之上 12px）
+    expect(stack).toContain('bottom-[var(--bottom-stack-offset)]')
+    expect(stack).toContain('left-1/2')
+    expect(stack).toContain('-translate-x-1/2')
+    expect(stack).toContain('z-48')
+    expect(stack).toContain('flex-col-reverse')
+    expect(stack).toContain('pointer-events-none')
     // 底部通栏整条取消
     expect(code).not.toContain('h-11 shrink-0')
     expect(code).not.toContain('border-t border-panel-line bg-toast')
@@ -467,8 +494,10 @@ describe('noticeLifecycle · 接线守卫', () => {
     expect(code).toContain('createNoticeRuntime')
     expect(code).toContain('noticeRuntime.absorb(state.notice)')
     expect(code).toContain('dismissNotice: () =>')
-    expect(code).toContain('showNotice: (text) => noticeRuntime.show(text)')
+    // 2026-12-03：两个入口都带可选 level（不传 = info，存量调用不变）
+    expect(code).toContain('showNotice: (text, level = \'info\') => noticeRuntime.show(text, level)')
     expect(code).toContain('noticeMeta: NoticeMeta | null')
+    expect(code).toContain('noticeLevel: NoticeLevel')
     expect(code).toContain('resetNoticeForTests')
     // 旧的、与视图互不感知的第二套机制必须彻底消失（注释里可以留作历史说明，
     // 但函数声明 / 计时器变量不能再存在）
@@ -494,16 +523,23 @@ describe('noticeLifecycle · 接线守卫', () => {
     expect(tw).toContain("48: '48'")
 
     // 扫描式生成约束：组件里必须写 z-48 字面量，不能拼模板串
-    const toast = readSrc('src/renderer/components/NoticeToast.tsx')
+    // 2026-12-03：z-48 随定位一起搬到了 `BottomStack`（气泡仍靠它压在场）
+    const toast = readSrc('src/renderer/components/BottomStack.tsx')
     expect(toast).toContain('z-48')
     expect(toast).not.toContain('`z-${')
   })
 
-  it('验收⑤（2026-11-13 改）：气泡贴底 bottom-4，ImportQueue 让位上移 bottom-16', () => {
+  it('验收⑤（2026-12-03 改）：ImportQueue 也进堆叠列（order=5），不再自己写 fixed 锚点', () => {
     const src = readSrc('src/renderer/components/ImportQueue.tsx')
-    expect(src).toContain('fixed bottom-16 left-1/2')
-    expect(src).not.toContain('fixed bottom-14')
-    expect(src).not.toContain('fixed bottom-3 left-1/2')
+    // 断言只看**代码**：文件头注释里逐字引用了旧写法（解释为什么改），别被自己的说明误伤
+    const code = codeOnly(src)
+    // 旧断言钉的是 `fixed bottom-16 left-1/2`（气泡还贴底 bottom-4 的时代）。
+    // 2026-12-03 气泡抬到状态栏之上 → 六件底部浮层统一进 `BottomStack`，
+    // "让位"由列完成，队列不再需要知道别人的高度。
+    expect(code).toContain('<BottomStackItem order={5}>')
+    expect(code).not.toContain('fixed bottom-16')
+    expect(code).not.toContain('fixed bottom-14')
+    expect(code).not.toContain('fixed bottom-3 left-1/2')
     expect(src).toContain('让位')
     // 绝对时间戳自动消失机制不许被动过
     expect(src).toContain('dismissRemainingMs(it.status, it.settledAt, now)')

@@ -1,8 +1,16 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import {
   IPC,
+  type FsCancelCopyBatchInput,
+  type ClipboardReadResult,
+  type ClipboardWriteInput,
+  type ClipboardWriteResult,
+  type FsCancelCopyBatchResult,
   type FsCompressEntriesInput,
   type FsCompressEntriesResult,
+  type FsCopyIntoPinInput,
+  type FsCopyIntoPinResult,
+  type FsCopyProgressEvent,
   type FsEntryThumbInput,
   type FsExtractArchiveInput,
   type FsExtractArchiveResult,
@@ -35,6 +43,8 @@ import {
   type PackageInspectResult,
   type PickDirectoryInput,
   type PinnedEntryThumbResult,
+  type ReclassifyApplyInput,
+  type ReclassifyPlanInput,
   type PluginLinkStatus,
   type ProjectCreateInput,
   type ProjectCreateResult,
@@ -70,6 +80,9 @@ import type {
   MergeMaterialPayload,
   MergeMaterialResult,
   MergeMaterialRollbackResult,
+  // 2026-12-02 拖放路由：重新归类的返回值（plan / outcome）
+  ReclassifyOutcomeItem,
+  ReclassifyPlan,
   RendererLogPayload,
   RenameFolderPlanItem,
   RenameFoldersResult,
@@ -311,6 +324,49 @@ const api = {
   openPinnedEntryWith: (input: FsOpenWithInput): Promise<FsOpenWithResult> =>
     ipcRenderer.invoke(IPC.fsOpenWith, input),
   /**
+   * 把外部文件 / 文件夹**原样**复制（或移动）进钉选目录（2026-12-02 拖放路由，docs/64 §2.2）。
+   *
+   * ⛔ 与 `import:paths` 是两条互斥通道：这里不解压、不按类型归档、**绝不动源文件**
+   * （`mode:'copy'` 时），也不走 `archiveDisposal`。渲染层只把落点决策器的结果转成
+   * 这一条调用，不自己拼路径（`pinId` + `dirRel` 由主进程解析成绝对路径）。
+   *
+   * **永不 reject**：部分失败在 `failed[]`（`sourceName` + 中文单行），整批失败才是
+   * `{ok:false, reason, error}`。⚠️ 本通道的 main handler 由 T02 落地：在那之前调用会
+   * 被 Electron 以 "No handler registered" 拒掉 —— T04 接线时必须等 T02 合并。
+   */
+  copyIntoPinnedDir: (input: FsCopyIntoPinInput): Promise<FsCopyIntoPinResult> =>
+    ipcRenderer.invoke(IPC.fsCopyIntoPin, input),
+  /**
+   * 把一组文件路径写进**系统**剪贴板（复制 / 剪切），资源管理器与桌面都能粘出来。
+   *
+   * ⚠️ 剪切只写标记、**不删文件**：源在粘贴那一刻才由接收方处理（Windows 语义）。
+   * 我们作为**发出方**时绝不加删除逻辑 —— 那是资源管理器的事。
+   * **永不 reject**；失败（含 10s 超时）降级成 `{ok:false, reason:'io'}`。
+   */
+  writeClipboardFiles: (input: ClipboardWriteInput): Promise<ClipboardWriteResult> =>
+    ipcRenderer.invoke(IPC.fsClipboardWrite, input),
+  /**
+   * 读回剪贴板里的文件列表 + 剪切标记。
+   * ⚠️ 判空**必须**走这条：`clipboard.availableFormats()` 看不到从资源管理器复制来的
+   * 文件列表（Electron 视角里可能压根没有这个格式）。
+   */
+  readClipboardFiles: (): Promise<ClipboardReadResult> =>
+    ipcRenderer.invoke(IPC.fsClipboardRead),
+  /** 取消一个进行中的复制 / 移动批次（条目边界生效；已完成的不回滚）。 */
+  cancelPinnedCopy: (input: FsCancelCopyBatchInput): Promise<FsCancelCopyBatchResult> =>
+    ipcRenderer.invoke(IPC.fsCancelCopyBatch, input),
+  /**
+   * 订阅复制 / 移动进度（按条目）。返回退订函数（与 `onImportEvent` 同款）——
+   * 浏览器面板每次打开都会订阅，不退订就会随开关次数累积泄漏。
+   */
+  onPinnedCopyProgress: (cb: (ev: FsCopyProgressEvent) => void): (() => void) => {
+    const handler = (_: unknown, ev: FsCopyProgressEvent) => cb(ev)
+    ipcRenderer.on(IPC.fsCopyProgress, handler)
+    return () => {
+      ipcRenderer.off(IPC.fsCopyProgress, handler)
+    }
+  },
+  /**
    * 取钉选目录里一个文件的缩略图（图标视图预览）：图片降采样 ≤512、SKP 提取内嵌
    * 预览、其他扩展名 `not-available`。`url` 走专用协议 `pinned-thumb://<缓存文件名>`，
    * `<img src>` 可直接用。**永不 reject**（失败在 `reason` 里，渲染层回退自绘图标）。
@@ -336,8 +392,15 @@ const api = {
    */
   renameFolders: (plan: RenameFolderPlanItem[]): Promise<RenameFoldersResult> =>
     ipcRenderer.invoke(IPC.renameFolders, plan),
-  /** 重扫库目录：返回资产 + 结构不符被跳过的清单（RA6，UI 提示数量用） */
-  rescan: (): Promise<RescanResult> => ipcRenderer.invoke(IPC.rescan),
+  /**
+   * 重扫库目录：返回资产 + 结构不符被跳过的清单（RA6，UI 提示数量用）。
+   *
+   * `locks`（2026-12-02 拖放路由）：用户定案的大类锁，形如 `[资产目录绝对路径, kind][]`。
+   * 扫描侧按**小写路径**建表（Windows 大小写不敏感），与调用方传进来的大小写无关；
+   * 被锁但磁盘目录已搬走的条目会在返回值 `droppedLocks` 里回传（渲染层负责清锁 + 提示）。
+   */
+  rescan: (locks?: Array<[string, string]>): Promise<RescanResult> =>
+    ipcRenderer.invoke(IPC.rescan, locks),
   sevenZipPath: (): Promise<string | null> => ipcRenderer.invoke(IPC.sevenZipPath),
 
   // ── T04 新增：拖出 / 缩略图 / 磁盘 / 索引备份 ──────────────────
@@ -426,6 +489,24 @@ const api = {
    */
   applyKindMigration: (assets: Asset[]): Promise<KindMoveResult[]> =>
     ipcRenderer.invoke(IPC.applyKindMigration, assets),
+
+  // ── 2026-12-02 拖放路由 · 「重新归类为…」（docs/64 §5.3 / docs/65 §1.4）──────
+  //
+  // ⚠️ 同样要传 `assets`：分类要在**新大类**下重跑词表（判据读 `files[].name`），
+  // 而那只有索引里有。路径仍不由渲染层说了算：main 用 `settings.libraryDir` 自己算目标。
+  /**
+   * 只读预演：这批资产改归到 `toKind` 会怎样（N 迁移 / M 跳过 / K 改名 / J 分类重置）。
+   * **零写入**（不建目录、不写快照、不搬盘），可以反复调用。
+   */
+  planReclassify: (input: ReclassifyPlanInput): Promise<ReclassifyPlan> =>
+    ipcRenderer.invoke(IPC.planReclassify, input),
+  /**
+   * 执行。main 按同一套判据**重新 plan** 后搬盘（不接受渲染层回传的计划）。
+   * 返回每项的**最终落盘值**；`kind` / `kindLocked` / `classifyReview` / `files[].kind` /
+   * `dedupeKey` 等字段的写库由渲染层 `store.reclassifyKind` 完成（顺序：先搬盘、后写库）。
+   */
+  applyReclassify: (input: ReclassifyApplyInput): Promise<ReclassifyOutcomeItem[]> =>
+    ipcRenderer.invoke(IPC.applyReclassify, input),
 
   // ── 2026-10-19 材质大类合并（docs/14 §2.3） ────────────────────
   /**

@@ -35,12 +35,14 @@ describe('normalizePinnedViewPrefs（单条）', () => {
     expect(normalizePinnedViewPrefs({ view: 'grid', sortKey: 'mtime', sortDir: 'desc' })).toEqual({
       view: 'grid',
       sortKey: 'mtime',
-      sortDir: 'desc'
+      sortDir: 'desc',
+      gridSize: 'md'
     })
     expect(normalizePinnedViewPrefs({ view: 'list', sortKey: 'size', sortDir: 'asc' })).toEqual({
       view: 'list',
       sortKey: 'size',
-      sortDir: 'asc'
+      sortDir: 'asc',
+      gridSize: 'md'
     })
     expect(normalizePinnedViewPrefs({ view: 'grid', sortKey: 'kind', sortDir: 'asc' }).sortKey).toBe(
       'kind'
@@ -51,12 +53,75 @@ describe('normalizePinnedViewPrefs（单条）', () => {
     expect(normalizePinnedViewPrefs({ view: 'big', sortKey: 'mtime', sortDir: 'desc' })).toEqual({
       view: 'list',
       sortKey: 'mtime',
-      sortDir: 'desc'
+      sortDir: 'desc',
+      gridSize: 'md'
     })
     expect(normalizePinnedViewPrefs({ view: 'grid', sortKey: 'date', sortDir: 'down' })).toEqual({
       view: 'grid',
       sortKey: 'name',
-      sortDir: 'asc'
+      sortDir: 'asc',
+      gridSize: 'md'
+    })
+  })
+})
+
+/**
+ * 图标尺寸档（2026-12-01 用户需求②：超大 / 大 / 中 / 小）。
+ *
+ * 这一组的核心不是"4 个值都能过"，而是**两个不许退让的口径**：
+ * 1. 老档（没有 `gridSize` 字段）必须一律归一化成 `md` —— `md` 就是改造前的
+ *    112px 那一档，否则升级等于把所有人的界面悄悄改了；
+ * 2. 脏值只丢这一个字段，`view` / `sortKey` / `sortDir` 一个都不许被带下去
+ *    （单项降级的纪律，见 `shared/pinnedViewPrefs.ts` 文件头）。
+ */
+describe('gridSize（图标尺寸档）', () => {
+  it('4 档都能原样保留', () => {
+    for (const size of ['xl', 'lg', 'md', 'sm'] as const) {
+      const out = normalizePinnedViewPrefs({ view: 'grid', gridSize: size })
+      expect(out.gridSize).toBe(size)
+      expect(out.view).toBe('grid')
+    }
+  })
+
+  it('缺字段（老版本 settings）→ md，且不影响同条其它字段', () => {
+    // 这就是升级路径：老档里根本没有 gridSize，读出来必须等于改造前的唯一一档
+    expect(normalizePinnedViewPrefs({ view: 'grid', sortKey: 'size', sortDir: 'desc' })).toEqual({
+      view: 'grid',
+      sortKey: 'size',
+      sortDir: 'desc',
+      gridSize: 'md'
+    })
+    expect(normalizePinnedViewPrefs(undefined).gridSize).toBe('md')
+    expect(normalizePinnedViewPrefs({}).gridSize).toBe('md')
+  })
+
+  it('脏值只丢 gridSize：其它字段照旧（不许连坐、不许抛错）', () => {
+    for (const dirty of ['huge', 'XL', '', null, 42, {}, ['xl'], true]) {
+      const out = normalizePinnedViewPrefs({
+        view: 'grid',
+        sortKey: 'mtime',
+        sortDir: 'desc',
+        gridSize: dirty
+      })
+      expect(out).toEqual({
+        view: 'grid',
+        sortKey: 'mtime',
+        sortDir: 'desc',
+        gridSize: 'md'
+      })
+    }
+  })
+
+  it('整表归一化：逐条带 gridSize，脏值只影响自己那一条', () => {
+    const out = normalizePinnedViewPrefsMap({
+      big: { view: 'grid', gridSize: 'xl' },
+      bad: { view: 'grid', gridSize: 'gigantic' },
+      old: { view: 'grid' }
+    })
+    expect(out).toEqual({
+      big: { view: 'grid', sortKey: 'name', sortDir: 'asc', gridSize: 'xl' },
+      bad: { view: 'grid', sortKey: 'name', sortDir: 'asc', gridSize: 'md' },
+      old: { view: 'grid', sortKey: 'name', sortDir: 'asc', gridSize: 'md' }
     })
   })
 })
@@ -78,7 +143,9 @@ describe('normalizePinnedViewPrefsMap（整表）', () => {
       p3: [{ view: 'grid' }],
       p4: { view: 'grid', sortKey: 'size', sortDir: 'desc' }
     })
-    expect(out).toEqual({ p4: { view: 'grid', sortKey: 'size', sortDir: 'desc' } })
+    expect(out).toEqual({
+      p4: { view: 'grid', sortKey: 'size', sortDir: 'desc', gridSize: 'md' }
+    })
   })
 
   it('合法条目逐字段归一化（脏字段不连坐同条的其它字段）', () => {
@@ -88,9 +155,9 @@ describe('normalizePinnedViewPrefsMap（整表）', () => {
       c: {}
     })
     expect(out).toEqual({
-      a: { view: 'grid', sortKey: 'name', sortDir: 'asc' },
-      b: { view: 'list', sortKey: 'kind', sortDir: 'asc' },
-      c: { view: 'list', sortKey: 'name', sortDir: 'asc' }
+      a: { view: 'grid', sortKey: 'name', sortDir: 'asc', gridSize: 'md' },
+      b: { view: 'list', sortKey: 'kind', sortDir: 'asc', gridSize: 'md' },
+      c: { view: 'list', sortKey: 'name', sortDir: 'asc', gridSize: 'md' }
     })
   })
 
@@ -138,8 +205,8 @@ describe('Settings 单项降级：脏 pinnedViewPrefs 不拖垮整份设置', ()
     if (!parsed.success) return
     const s = migrateSettings(parsed.data)
     expect(s.pinnedViewPrefs).toEqual({
-      good: { view: 'grid', sortKey: 'mtime', sortDir: 'desc' },
-      weird: { view: 'list', sortKey: 'size', sortDir: 'asc' }
+      good: { view: 'grid', sortKey: 'mtime', sortDir: 'desc', gridSize: 'md' },
+      weird: { view: 'list', sortKey: 'size', sortDir: 'asc', gridSize: 'md' }
     })
   })
 
@@ -149,8 +216,20 @@ describe('Settings 单项降级：脏 pinnedViewPrefs 不拖垮整份设置', ()
       pinnedViewPrefs: { a: { view: 'grid' }, b: 1 }
     } as unknown as Parameters<typeof normalizeSettings>[0])
     expect(s.libraryDir).toBe(LIB)
-    expect(s.pinnedViewPrefs).toEqual({ a: { view: 'grid', sortKey: 'name', sortDir: 'asc' } })
+    expect(s.pinnedViewPrefs).toEqual({
+      a: { view: 'grid', sortKey: 'name', sortDir: 'asc', gridSize: 'md' }
+    })
     expect(normalizeSettings({ libraryDir: LIB }).pinnedViewPrefs).toEqual({})
+  })
+
+  it('gridSize 脏值不拖垮整份 settings（libraryDir 与其它条目都保住）', () => {
+    const s = normalizeSettings({
+      libraryDir: LIB,
+      pinnedViewPrefs: { a: { view: 'grid', gridSize: 'gigantic' } }
+    } as unknown as Parameters<typeof normalizeSettings>[0])
+    expect(s.libraryDir).toBe(LIB)
+    expect(s.pinnedViewPrefs.a?.gridSize).toBe('md')
+    expect(s.pinnedViewPrefs.a?.view).toBe('grid')
   })
 })
 

@@ -24,6 +24,7 @@
  * - 删除必确认：删模板 / 删节点（连带子树）/ 恢复出厂都弹确认层。
  */
 import { useEffect, useRef, useState, type DragEvent, type ReactElement } from 'react'
+import { DROP_CLAIM_ATTR, DROP_CLAIM_ID_ATTR } from '../logic/dropRoute'
 import { useVault } from '../store'
 import { Modal } from './Modal'
 import { hasAssetDragPayload } from '../logic/dragAssign'
@@ -563,6 +564,8 @@ export function ProjectTemplatesEditor() {
       onDragLeave={handleDragLeave}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
+      /* 已占用落点：模板编辑器里拖文件夹 = 扫描生成模板（同上，claim 是兜底） */
+      {...{ [DROP_CLAIM_ATTR]: "local", [DROP_CLAIM_ID_ATTR]: "template-editor" }}
     >
       {/* 拖入悬停遮罩（pointer-events-none：不挡 drop 落点） */}
       {dropActive && (

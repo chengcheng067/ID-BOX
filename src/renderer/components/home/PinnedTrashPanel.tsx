@@ -14,6 +14,7 @@
  */
 import { useCallback, useEffect, useState, type ReactElement } from 'react'
 import { useEscLayer } from '../../logic/escLayer'
+import { DROP_ZONE_ATTR } from '../../logic/dropRoute'
 import { zClassForDepth } from '../../logic/zStack'
 import { useVault } from '../../store'
 import {
@@ -113,10 +114,10 @@ export function PinnedTrashPanel({
             setEntries((prev) => prev.filter((item) => item.token !== entry.token))
             onRestored()
           } else {
-            setNotice(result.error)
+            setNotice(result.error, 'error')
           }
         })
-        .catch(() => setNotice('还原失败，请重试'))
+        .catch(() => setNotice('还原失败，请重试', 'error'))
         .finally(() => setBusyToken(null))
     },
     [busyToken, pinId, onRestored, setNotice]
@@ -126,6 +127,12 @@ export function PinnedTrashPanel({
     <div
       className={`dialog-scrim fixed inset-0 ${zClassForDepth(depth)} flex items-center justify-center p-6`}
       onClick={onClose}
+      /* R9：回收站一律拒（2026-12-02 拖放路由）。
+         **必须显式声明**：不声明的话，drop 会冒泡到祖先的钉选浏览器落点（R4），
+         用户把文件拖到回收站面板上就会真的放进当前目录 —— 比"没反应"糟得多。
+         文案留空（只显示禁止光标）：拖拽删除是高危不可逆动作，用文案劝一句
+         反而像在诱导（PRD §2.3 R9）。 */
+      {...{ [DROP_ZONE_ATTR]: 'recycle' }}
     >
       <div
         className="flex max-h-[min(80vh,640px)] w-full max-w-[520px] flex-col rounded-modal border border-line bg-surface shadow-modal"

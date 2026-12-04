@@ -16,6 +16,9 @@ import type {
   ImportEvent,
   MergeMaterialDetectResult,
   MergeMaterialSource,
+  ReclassifyChoice,
+  ReclassifyOutcomeItem,
+  ReclassifyPlan,
   SavedView,
   Settings,
   ThumbStatus
@@ -60,6 +63,21 @@ import { planDuplicateCleanup, planThumbPresenceRepair } from './logic/recordHyg
 import { planCoverSelfHeal } from './logic/coverSelfHeal'
 import { assetFileAbs } from './logic/assetPath'
 import { toDeleteTargets, type DeleteTarget } from './logic/deleteFlow'
+// 拖放路由（2026-12-02，docs/64/65 T04）：执行计划 + 结果文案
+import type { DropRunPlan } from './logic/dropDispatch'
+import {
+  newPinnedDropBatchId,
+  summarizePinnedDrop,
+  type PinnedDropSummary
+} from './logic/pinnedDrop'
+import type { FsCopyFailedItem, FsPlacedItem } from '../shared/ipc'
+// 「重新归类为…」（2026-12-02 T05）：分组/合并/文案走纯逻辑，字段清单走 shared
+import {
+  mergePlans,
+  reclassifyChoiceLabel,
+  splitByTargetKind
+} from './logic/reclassify'
+import { buildReclassifiedAsset } from '../shared/reclassifyRecord'
 // 删除撤销期三档（0 / 3000 / 5000）：用户可在设置·数据与备份里改。
 // `graceMs` 已是 `pendingDelete` 的字段，所以这里只负责**取值**，纯函数的默认参数
 // （`DELETE_GRACE_MS`）保持不动，避免既有 import 炸掉。
@@ -69,8 +87,10 @@ import { normalizeUndoGraceMs } from '../shared/undoGrace'
 import {
   NOTICE_SHOW_MS,
   createNoticeRuntime,
+  noticeLevelOf,
   splitNotice,
   toNoticeState,
+  type NoticeLevel,
   type NoticeMeta,
   type NoticeState
 } from './logic/noticeLifecycle'
@@ -777,8 +797,8 @@ export function resetInboxForTests(): void {
  * - 现在 `noticeRuntime.enqueue()` 用绝对到期时间 + 来源 id 统一排期，最后一条
  *   到点同样会清空，且在组件卸载 / 重挂后依然生效。
  */
-function enqueueNotice(text: string): void {
-  noticeRuntime.enqueue(text)
+function enqueueNotice(text: string, level: NoticeLevel = 'info'): void {
+  noticeRuntime.enqueue(text, level)
 }
 
 /**
@@ -1510,6 +1530,23 @@ export interface AssignSummary {
 }
 
 /**
+ * 归类结果的**附加项**（撤销条里装不下的那些）。
+ *
+ * 为什么单独抽出来：拖拽归类成功后底部撤销条写着「已归类 N 个到「a / b」」，
+ * 它已经说了"移了多少、去哪了"。只有这几件事它说不了，才该进提示气泡：
+ * 重名改名 / 已在该分类未动 / 失败 / 输入的分类名被规范化。
+ * `assignCategory` 与 `assignCategoryWithUndo` 共用这一份措辞，避免"下次改口径要搜两句中文"。
+ */
+export function assignFollowUpText(summary: AssignSummary, changed: boolean): string | null {
+  const parts: string[] = []
+  if (summary.renamed > 0) parts.push(`${summary.renamed} 个因目标重名自动改名`)
+  if (summary.skipped > 0) parts.push(`${summary.skipped} 个已在该分类未动`)
+  if (summary.failed > 0) parts.push(`${summary.failed} 个失败（目录不存在或路径非法）`)
+  if (changed) parts.push('输入的分类名已被规范化（非法字符清洗或超长截断）')
+  return parts.length === 0 ? null : parts.join('；')
+}
+
+/**
  * 批量改名的一条请求（由重命名弹窗从预览表投影）。
  * 只带 `id` + 目标名：绝对路径由 store 从当前记录里取，**不信任 UI 传来的路径**。
  */
@@ -1588,6 +1625,29 @@ function newHomePinnedId(): string {
   return `pin-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
+/**
+ * 一次「放入钉选目录」的进行中 / 结果状态（`PinnedDropBar` 渲染它）。
+ *
+ * 为什么放 store 而不是组件 state：拖放是**全窗手势**，落点可能是首页的钉选卡
+ * （此时钉选浏览器根本没挂载），结果条却必须照样出现 —— 只有状态层能同时服务
+ * 两种挂载形态。同一时刻只保留最新一批（用户在 5 秒内连拖两次时，先看最新那条）。
+ */
+interface PinnedDropUi {
+  batchId: string
+  pinId: string
+  /** 相对钉选根的目录（空串 = 根）；结果条的「解压」按钮要用它 */
+  dirRel: string
+  dirName: string
+  mode: 'copy' | 'move'
+  done: number
+  total: number
+  /** `null` = 还在跑（结果条显示 N/M + 取消按钮） */
+  summary: PinnedDropSummary | null
+  placed: FsPlacedItem[]
+  failed: FsCopyFailedItem[]
+  cancelled: boolean
+}
+
 interface VaultState {
   assets: Asset[]
   filters: Filters
@@ -1602,6 +1662,16 @@ interface VaultState {
    */
   lastClickedId: string | null
   imports: ImportItem[]
+  /** 最近一次「放入钉选目录」的进度 / 结果（null = 没有进行中也没有结果） */
+  pinnedDrop: PinnedDropUi | null
+  /**
+   * 钉选目录内容版本号：放入成功 / 就地解压后 +1。
+   *
+   * 为什么要一个版本号而不是让浏览器自己 `refreshTick`：落点可能在**首页的钉选卡**上
+   * （浏览器没挂载），但结果条的「解压」按钮解完后浏览器需要刷新；只有状态层能给
+   * "没挂载时发生的变更"留一个可观察的信号。
+   */
+  pinnedDropVersion: number
   settings: Settings | null
   ready: boolean
   pendingDelete: PendingDelete | null
@@ -1609,6 +1679,14 @@ interface VaultState {
   pendingAssign: PendingAssign | null
   /** 全局轻提示（assignCategory 的 renamed/failed 反馈、迁移结果等）；null = 无 */
   notice: string | null
+  /**
+   * `notice` 的级别（2026-12-03）。`error` = 提示出现时用户的操作**没生效**
+   * （写入剪贴板失败 / 新建文件夹失败 / 粘贴失败…）→ 气泡渲染红叉 + 红字。
+   *
+   * 只影响图标与文字色，**不影响**生命周期与撤销条；不传 = `info`，约 90 处
+   * 裸写 `set({ notice })` 的存量行为不变（由 `absorb()` 统一按 `info` 收口）。
+   */
+  noticeLevel: NoticeLevel
   /**
    * notice 的**到期元数据**（来源 id + 绝对到期时间），由状态层计时器统一维护。
    *
@@ -1788,6 +1866,24 @@ interface VaultState {
    */
   pruneSelection: (visibleIds: string[]) => void
   importPaths: (paths: string[]) => Promise<void>
+  // ── 拖放路由（2026-12-02，docs/64/65 T04）──────────────────────────────
+  /**
+   * 执行一次落点计划 —— **唯一执行入口**。
+   *
+   * 三个入口（全窗兜底 / 首页钉选卡 / 钉选浏览器）都调它，绝不允许谁自己再写一遍
+   * `switch (plan.kind)`：那必然出现"卡片上按 Shift 是移动、浏览器里是复制"的分裂。
+   *
+   * - `import` → 既有 `importPaths`（零改动）；
+   * - `pin` → `fs:copyIntoPin`（独立通道：不解压、不进库、不动源文件）；
+   * - `reject` → 有文案就 `showNotice`，没有（回收站）就什么都不做（只显示禁止光标）。
+   */
+  runDropPlan: (plan: DropRunPlan) => void
+  /** 取消当前批次（条目边界生效；已放入的不回滚） */
+  cancelPinnedDrop: () => void
+  /** 手动关掉结果条（也用于 5 秒自动消失） */
+  dismissPinnedDrop: () => void
+  /** 结果条上的「解压」：走既有 `fs:extractArchive`（原包保留，解到同目录同名文件夹） */
+  extractPinnedOffer: (name: string) => void
   dismissImport: (item: string) => void
   /**
    * 请求取消当前导入批次（2026-10 导入取消）。
@@ -1819,7 +1915,21 @@ interface VaultState {
   /** 清空回收站（全部软删项 → 系统回收站） */
   emptyTrash: () => Promise<void>
   // ── 分类（T07）─────────────────────────────────────────────
-  assignCategory: (ids: string[], category1: string, category2: string) => Promise<AssignSummary>
+  /**
+   * 指派分类。
+   *
+   * `opts.silent = true`：**不让它自己发提示**，由调用方决定说什么。
+   * 唯一用途是 `assignCategoryWithUndo`（拖拽归类）—— 那条路径会出 5 秒撤销条，
+   * 而撤销条自己写着「已归类 N 个到「a / b」」，再发一条「已移动 N 个资产到…」
+   * 就是屏幕上两句话讲同一件事（2026-12-03 用户实测截图）。此时由调用方用
+   * `assignFollowUpText()` 只补撤销条装不下的部分（重名改名 / 跳过 / 失败 / 分类名被规范化）。
+   */
+  assignCategory: (
+    ids: string[],
+    category1: string,
+    category2: string,
+    opts?: { silent?: boolean }
+  ) => Promise<AssignSummary>
   /**
    * 用户在待确认浮层里**定案**（T2，`docs/35 §5.1` · `docs/35 §4.2`）。
    *
@@ -2007,6 +2117,34 @@ interface VaultState {
   closeTriage: () => void
   openCategoryPicker: (ids: string[]) => void
   closeCategoryPicker: () => void
+  // ── 2026-12-02 拖放路由 · 「重新归类为…」（docs/64 §5.3 / docs/65 §1.4）────
+  /**
+   * 重新归类弹窗的目标集合；`null` = 关闭。与 `categoryPickerIds` 同一模式
+   * （App 挂一个弹窗，不放组件本地 state —— 详情面板 / 右键菜单 / 将来的批量条
+   * 三个入口都要能开它）。
+   */
+  reclassifyIds: string[] | null
+  /** 正在执行（防双击、防并发两批同时搬盘） */
+  reclassifyKindBusy: boolean
+  openReclassify: (ids: string[]) => void
+  closeReclassify: () => void
+  /**
+   * 只读预演：调 `asset:planReclassify`（**按目标 kind 分组**，见 `logic/reclassify.ts`
+   * 头注释），合并成一份给确认层看。零写入，可以随选项切换反复调。
+   */
+  previewReclassify: (
+    ids: string[],
+    choice: ReclassifyChoice
+  ) => Promise<{ plan: ReclassifyPlan; sampleTarget: string | null }>
+  /**
+   * 执行重新归类（**五步编排**，顺序不可换）：
+   * ① 关掉可能指向这些资产的视图 → ② 预演（含分组）→ ③ 主进程搬盘 →
+   * ④ 写库（`buildReclassifiedAsset`，一次 `bulkPut`）→ ⑤ 缩略图重生 + 汇总。
+   *
+   * 失败中断点：预演出 `migratable === 0` 直接收口（不搬盘）；主进程某组失败 →
+   * 该组**不写库**，其余组照常；写库抛错 → **补偿搬回**（见实现注释）。
+   */
+  reclassifyKind: (ids: string[], choice: ReclassifyChoice) => Promise<void>
   // ── 0.6.0 批量重命名（docs/22 §3.4） ────────────────────────
   /**
    * 批量重命名弹窗的目标集合；`null` = 关闭。
@@ -2032,13 +2170,14 @@ interface VaultState {
   /**
    * 存量提示入口（组件里 ~30 处调用）。2026-11-10 起统一汇入状态层 `noticeRuntime`：
    * `null` = 关闭当前提示，非 null = 显示一条（换新 id + 新到期时间（NOTICE_SHOW_MS））。
+   * `level` 不传 = `info`（存量调用无需改动）；失败沿用它传 `'error'`。
    */
-  setNotice: (n: string | null) => void
+  setNotice: (n: string | null, level?: NoticeLevel) => void
   /**
    * 统一提示入口（新代码推荐）。与 `setNotice` / `enqueueNotice` / 约 90 处裸
    * `set({ notice })` 一起收敛到**同一个**状态层运行时，见 `logic/noticeLifecycle.ts`。
    */
-  showNotice: (text: string) => void
+  showNotice: (text: string, level?: NoticeLevel) => void
   /** 手动关闭当前提示（底部气泡的 ✕）；按 id 校验，绝不误清后来的新提示。 */
   dismissNotice: () => void
   // ── 资产操作 ────────────────────────────────────────────────
@@ -2316,6 +2455,30 @@ function commitAsset(set: (fn: (s: VaultState) => Partial<VaultState>) => void, 
 }
 
 /**
+ * 重新归类时清理旧球图失败 → **只记日志**（2026-12-03）。
+ *
+ * 为什么不弹 notice：文件已经搬完、索引已经写对，用户关心的结果全部成立；
+ * 一张几 KB 的孤儿 PNG 只是占空间（`pruneThumbs` 下次会收），拿它打断迁移是喧宾夺主。
+ * 但**必须留痕** —— 否则"球图清不掉"这类问题永远只能靠肉眼在 thumbs 目录里发现。
+ */
+function warnReclassifyCleanup(id: string, name: string, err: unknown): void {
+  const context = { id, name, reason: err instanceof Error ? err.message : String(err) }
+  try {
+    if (typeof window !== 'undefined' && typeof window.modvault?.reportLog === 'function') {
+      window.modvault.reportLog({
+        level: 'warn',
+        message: 'reclassify:ball-thumb-cleanup-failed',
+        context
+      })
+    } else {
+      console.warn('[reclassify] 旧球图清理失败（不影响迁移）', context)
+    }
+  } catch {
+    /* 日志失败绝不影响主流程 */
+  }
+}
+
+/**
  * 知末商品 ID 一次性回填（0.6.3，用户 2026-10 反馈）。
  *
  * 背景：`Asset.zhimoId` 是本期新增字段，历史索引记录**全都没有**。
@@ -2437,7 +2600,7 @@ async function regenThumbSweep(
   coverAbs: string,
   nextCoverSource?: CoverSource
 ): Promise<{ thumbPath?: string; thumbStatus: ThumbStatus }> {
-  const first = await window.modvault.ensureThumb(id, coverAbs).catch(() => null)
+  const first = await safeEnsureThumb(id, coverAbs)
   if (!first) return { thumbStatus: 'none' }
 
   const asset = useVault.getState().assets.find((a) => a.id === id)
@@ -2469,7 +2632,7 @@ async function regenThumbSweep(
   // B：非球图资产（模型 / HDR / 字体…，本资产没有球图可误删）
   //    —— 通配删旧 salt → 再补回（与历史行为一致，缓存目录不残留历史 salt）
   await window.modvault.deleteThumb(id).catch(() => 0)
-  const finalName = await window.modvault.ensureThumb(id, coverAbs).catch(() => null)
+  const finalName = await safeEnsureThumb(id, coverAbs)
   return finalName
     ? { thumbPath: finalName, thumbStatus: 'ready' }
     : { thumbStatus: 'none' }
@@ -3328,6 +3491,68 @@ function warnUseStatWriteFailed(id: string, err: unknown): void {
   }
 }
 
+/**
+ * 复制进度订阅（幂等，模块级只注册一次）。
+ *
+ * ⚠️ **必须按 `batchId` 过滤**：用户快速拖两次会有两个批次并行（第一批还没跑完
+ * 就拖了第二批），不过滤就会串台 —— 结果条上显示的是别人的 N/M，甚至被别人的
+ * 进度提前"跑完"。
+ */
+/**
+ * 补偿：把已经搬走的文件夹按**原 kind** 搬回去（只在"搬盘成功、写库失败"时调用）。
+ *
+ * 返回可以直接写库的新记录（按**补偿后的磁盘现状**生成，而不是原记录 —— 原记录指向的
+ * 目录已经不在了）。已知代价：分类会被重跑（多半是「未分类」），不再是用户原来的分类。
+ * 接受这个代价的理由：宁可"分类丢了"，也不能留"索引指向一个不存在的目录"——
+ * 后者在界面上表现为资产凭空消失，用户会以为文件被删了。
+ *
+ * 每一轮 revert 都是「把记录当前所在目录 → 原板块」，与正向搬盘同一套 `moveAssetCategory`，
+ * 因此 self-target / 重名 / 跨盘的行为完全一致。
+ */
+async function revertReclassified(
+  updated: readonly Asset[],
+  originals: ReadonlyMap<string, Asset>
+): Promise<Asset[]> {
+  const restored: Asset[] = []
+  const now = Date.now()
+  for (const rec of updated) {
+    const original = originals.get(rec.id)
+    if (original === undefined) continue
+    const out = await window.modvault
+      .applyReclassify({ assets: [rec], toKind: original.kind })
+      .catch(() => null)
+    const item = out?.[0]
+    if (item === undefined || item.error !== undefined || item.skipped) continue
+    restored.push(
+      buildReclassifiedAsset(
+        rec,
+        {
+          folder: item.folder,
+          name: item.name,
+          relFolder: item.relFolder,
+          category1: item.category1,
+          category2: item.category2,
+          toKind: item.toKind
+        },
+        now
+      )
+    )
+  }
+  return restored
+}
+
+let pinnedCopyProgressBound = false
+function ensurePinnedCopyProgressBound(): void {
+  if (pinnedCopyProgressBound) return
+  pinnedCopyProgressBound = true
+  if (typeof window.modvault.onPinnedCopyProgress !== 'function') return
+  window.modvault.onPinnedCopyProgress((ev) => {
+    const cur = useVault.getState().pinnedDrop
+    if (cur === null || cur.batchId !== ev.batchId) return
+    useVault.setState({ pinnedDrop: { ...cur, done: ev.done, total: ev.total } })
+  })
+}
+
 export const useVault = create<VaultState>((set, get) => ({
   assets: [],
   filters: { ...DEFAULT_FILTERS },
@@ -3335,11 +3560,20 @@ export const useVault = create<VaultState>((set, get) => ({
   selectedIds: [],
   lastClickedId: null,
   imports: [],
+  pinnedDrop: null,
+  pinnedDropVersion: 0,
   settings: null,
   ready: false,
   pendingDelete: null,
   pendingAssign: null,
   notice: null,
+  /**
+   * 当前提示的级别（2026-12-03 用户实测：「失败了是不是前面该是叉叉？」）。
+   *
+   * 与 `notice` **成对写入**（唯一的写回口是 `emitNoticeState()`），所以不会出现
+   * 「红叉配成功文案」。判据只有一条：**这条提示出现时用户的操作有没有生效**。
+   */
+  noticeLevel: 'info' as NoticeLevel,
   noticeMeta: null,
   legacyLayoutCount: 0,
   rescanBackupCount: 0,
@@ -3348,6 +3582,8 @@ export const useVault = create<VaultState>((set, get) => ({
   materialMergeBusy: false,
   zhimoCoverBusyId: null,
   reclassifyBusy: false,
+  reclassifyIds: null,
+  reclassifyKindBusy: false,
   reclassifyBackupCount: 0,
   zhimoReclassBackupCount: 0,
   zhimoReclass: { ...IDLE_ZHIMO_RECLASS_STATE },
@@ -3651,7 +3887,8 @@ export const useVault = create<VaultState>((set, get) => ({
       await get().saveSettings({ savedViews: savedViews.filter((v) => v.id !== id) })
       return true
     } catch (err) {
-      set({ notice: `删除集合失败：${err instanceof Error ? err.message : String(err)}` })
+      // 集合没删掉 = 操作没生效 → error（红叉）；文案一个字未改
+      get().setNotice(`删除集合失败：${err instanceof Error ? err.message : String(err)}`, 'error')
       return false
     }
   },
@@ -3754,6 +3991,150 @@ export const useVault = create<VaultState>((set, get) => ({
         lastClickedId: s.lastClickedId && keep.has(s.lastClickedId) ? s.lastClickedId : null
       })
     }),
+
+  runDropPlan: (plan) => {
+    if (plan.kind === 'none') return
+    if (plan.kind === 'reject') {
+      // 回收站那一档 `text === null`：只显示禁止光标，不弹文案（PRD §3.3）
+      if (plan.text !== null) get().showNotice(plan.text)
+      return
+    }
+    if (plan.kind === 'import') {
+      // 导入分支零改动：复用既有链路（位置由类型决定）
+      void get().importPaths(plan.paths)
+      return
+    }
+    // ── 钉选落点：独立复制通道 ──
+    if (typeof window.modvault.copyIntoPinnedDir !== 'function') {
+      get().showNotice('功能就绪中，请稍候再试')
+      return
+    }
+    ensurePinnedCopyProgressBound()
+    const batchId = newPinnedDropBatchId()
+    set({
+      pinnedDrop: {
+        batchId,
+        pinId: plan.pinId,
+        dirRel: plan.dirRel,
+        dirName: plan.dirName,
+        mode: plan.mode,
+        done: 0,
+        total: plan.sources.length,
+        summary: null,
+        placed: [],
+        failed: [],
+        cancelled: false
+      }
+    })
+    void window.modvault
+      .copyIntoPinnedDir({
+        pinId: plan.pinId,
+        dirRel: plan.dirRel,
+        sources: plan.sources,
+        mode: plan.mode,
+        batchId
+      })
+      .then((res) => {
+        const cur = get().pinnedDrop
+        // 期间又拖了一批 → 这一批的结果直接丢弃（结果条只服务最新一批）
+        if (cur === null || cur.batchId !== batchId) return
+        if (!res.ok) {
+          set({
+            pinnedDrop: {
+              ...cur,
+              done: cur.total,
+              summary: {
+                key: 'result.partial',
+                text: res.error,
+                extra: [],
+                blocking: true,
+                extractable: [],
+                failedMessages: []
+              }
+            }
+          })
+          return
+        }
+        const sameDir = res.sameDir?.length ?? 0
+        const summary = summarizePinnedDrop({
+          dirName: cur.dirName,
+          mode: cur.mode,
+          placed: res.placed,
+          failed: res.failed,
+          cancelled: res.cancelled,
+          sameDir
+        })
+        set((s) => ({
+          pinnedDrop: {
+            ...cur,
+            done: res.placed.length + res.failed.length + sameDir,
+            summary,
+            placed: res.placed,
+            failed: res.failed,
+            cancelled: res.cancelled
+          },
+          // 有东西真的落位才刷新列表（全失败 / 空转没必要刷，也避免闪一下）
+          pinnedDropVersion: res.placed.length > 0 ? s.pinnedDropVersion + 1 : s.pinnedDropVersion
+        }))
+      })
+      .catch(() => {
+        const cur = get().pinnedDrop
+        if (cur === null || cur.batchId !== batchId) return
+        set({
+          pinnedDrop: {
+            ...cur,
+            summary: {
+              key: 'result.partial',
+              text: '放入失败，请重试',
+              extra: [],
+              blocking: true,
+              extractable: [],
+              failedMessages: []
+            }
+          }
+        })
+      })
+  },
+
+  cancelPinnedDrop: () => {
+    const cur = get().pinnedDrop
+    // 已经出结果的批次不再取消（结果条上的「取消」只对进行中有效）
+    if (cur === null || cur.summary !== null) return
+    if (typeof window.modvault.cancelPinnedCopy !== 'function') return
+    void window.modvault.cancelPinnedCopy({ batchId: cur.batchId }).catch(() => undefined)
+  },
+
+  dismissPinnedDrop: () => {
+    set({ pinnedDrop: null })
+  },
+
+  extractPinnedOffer: (name) => {
+    const cur = get().pinnedDrop
+    if (cur === null || typeof window.modvault.extractPinnedArchive !== 'function') return
+    // 先把这个名字从"可解压清单"里摘掉：用户点过一次就不该再看到同一个按钮
+    if (cur.summary !== null) {
+      set({
+        pinnedDrop: {
+          ...cur,
+          summary: {
+            ...cur.summary,
+            extractable: cur.summary.extractable.filter((n) => n !== name)
+          }
+        }
+      })
+    }
+    void window.modvault
+      .extractPinnedArchive({ pinId: cur.pinId, dirRel: cur.dirRel, name })
+      .then((res) => {
+        if (!res.ok) {
+          get().showNotice(res.error)
+          return
+        }
+        set((s) => ({ pinnedDropVersion: s.pinnedDropVersion + 1 }))
+        get().showNotice(`已解压到「${res.dirName}」`)
+      })
+      .catch(() => get().showNotice('解压失败，请重试'))
+  },
 
   async importPaths(paths) {
     // 新一轮导入开始：复位「本批已切回资产视图」闩锁。
@@ -3924,9 +4305,11 @@ export const useVault = create<VaultState>((set, get) => ({
       // 因 asar 内 spawn ENOENT 把每个路径都报成 failed，渲染层看到 removed 为空
       // 就直接 return，资产原地不动且毫无提示）。现在失败必须给用户反馈。
       if (removed.length === 0) {
-        set({
-          notice: `删除失败：${targets.length} 个资产未能移入回收站（文件可能被其他程序占用），已保留在原位置`
-        })
+        // 一个都没删成 → error（红叉）；文案一个字未改
+        get().setNotice(
+          `删除失败：${targets.length} 个资产未能移入回收站（文件可能被其他程序占用），已保留在原位置`,
+          'error'
+        )
         return
       }
 
@@ -3977,10 +4360,11 @@ export const useVault = create<VaultState>((set, get) => ({
     if (updated.length > 0) await db.assets.bulkPut(updated)
 
     if (updated.length === 0) {
-      // 一项都没成功：不改任何记录，明确告诉用户文件还在原地
-      set({
-        notice: `删除失败：${targets.length} 个资产未能移入「最近删除」（文件可能被其他程序占用），已保留在原位置`
-      })
+      // 一项都没成功：不改任何记录，明确告诉用户文件还在原地（error = 红叉）
+      get().setNotice(
+        `删除失败：${targets.length} 个资产未能移入「最近删除」（文件可能被其他程序占用），已保留在原位置`,
+        'error'
+      )
       return
     }
 
@@ -4186,7 +4570,7 @@ export const useVault = create<VaultState>((set, get) => ({
    * `back.folder` 重新派生一次缩略图，否则记录会带着一个已被删除的文件名 + `'ready'`，
    * 用户看到的是一条永远裂图的资产（`repairThumbPresence` 只在下一次启动时跑）。
    */
-  async assignCategory(ids, category1, category2) {
+  async assignCategory(ids, category1, category2, opts) {
     const pair = normalizeCategoryPair(category1, category2)
     const targets = get().assets.filter((a) => ids.includes(a.id))
     const updatedList: Asset[] = []
@@ -4347,16 +4731,16 @@ export const useVault = create<VaultState>((set, get) => ({
     if (summary.moved === 0 && failed === 0) return summary
     const label = `${pair.category1} / ${pair.category2}`
     let notice = `已移动 ${summary.moved} 个资产到「${label}」`
-    if (renamed > 0) notice += `（${renamed} 个因目标重名自动改名）`
-    if (skipped > 0) notice += `，${skipped} 个已在该分类未动`
-    if (failed > 0) notice += `，${failed} 个失败（目录不存在或路径非法）`
-    // changed=false 的幂等操作不提示（06 v1.0.3 §9.2 规则 6）；changed=true（非法字符/截断被改写）才提示
-    if (pair.changed) notice += '。注意：输入的分类名已被规范化（非法字符清洗或超长截断）'
+    // 附加项走同一个 helper（重名 / 跳过 / 失败 / 分类名被规范化）
+    const extras = assignFollowUpText(summary, pair.changed)
+    if (extras !== null) notice += `；${extras}`
     // ── 插件快照（docs/39 §2.3）：分类指派是合法触发点，但**只有真移动过**才上报 ──
     // `moved === 0` 时磁盘与索引都没变化 → 没有可写的新内容；上报一次只会让插件看到
     // 一份与上一轮字节完全相同的快照（无意义落盘）。`skipped`/`failed` 不触发。
     if (summary.moved > 0) reportPluginSnapshot('assignCategory')
-    set({ notice })
+    // `silent`：调用方自己会给反馈（拖拽归类走撤销条，见 `assignCategoryWithUndo`）。
+    // 这里仍然把完整一句话拼好，只是不发 —— 口径只有一处定义。
+    if (opts?.silent !== true) set({ notice })
     return summary
   },
 
@@ -4447,11 +4831,22 @@ export const useVault = create<VaultState>((set, get) => ({
       targets,
       willMove.map((a) => a.id)
     )
-    // 传完整 ids：assignCategory 自己会跳过「已在目标分类」的，并在 notice 里报出个数
-    const summary = await get().assignCategory(ids, pair.category1, pair.category2)
+    // 传完整 ids：assignCategory 自己会跳过「已在目标分类」的
+    //
+    // `silent: true` 是这次修的重点（2026-12-03 用户实测「两个气泡说同一件事」）：
+    // 下面只要有 `moved > 0` 就会登记撤销条，而撤销条自己写着「已归类 N 个到「a / b」」。
+    // 若 assignCategory 再发一条「已移动 N 个资产到「a / b」…」，屏幕上就是两句同时说
+    // "搬了 N 个、搬到哪"。所以让它闭嘴，附加项（重名改名 / 跳过 / 失败 / 分类名被规范化）
+    // 由下面这段**只在那时**补一条。
+    const summary = await get().assignCategory(ids, pair.category1, pair.category2, { silent: true })
 
-    // 全失败 / 没有真实移动 → 不弹撤销条（失败原因已由 assignCategory 的 notice 说明）
-    if (summary.moved === 0) return summary
+    // 全失败 / 没有真实移动 → 不弹撤销条，但失败必须说（撤销条不在场，这里就是唯一反馈）
+    if (summary.moved === 0) {
+      if (summary.failed > 0) {
+        get().setNotice(assignFollowUpText(summary, pair.changed) ?? '归类失败', 'error')
+      }
+      return summary
+    }
 
     set({
       pendingAssign: {
@@ -4464,6 +4859,14 @@ export const useVault = create<VaultState>((set, get) => ({
         moved: summary.moved
       }
     })
+    // 撤销条装不下的部分（一句都没有就**什么都不发**，避免重复）
+    const followUp = assignFollowUpText(summary, pair.changed)
+    if (followUp !== null) {
+      get().setNotice(followUp, summary.failed > 0 ? 'error' : 'info')
+    } else {
+      // 不用说话时收掉上一条：notice 是单槽位，留着旧文案就会与撤销条并排显示
+      get().setNotice(null)
+    }
     return summary
   },
 
@@ -4490,9 +4893,10 @@ export const useVault = create<VaultState>((set, get) => ({
         failed += s.failed
       }
     } catch (err) {
-      set({
-        notice: `撤销归类失败：${err instanceof Error ? err.message : String(err)}`
-      })
+      get().setNotice(
+        `撤销归类失败：${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      )
       return
     }
 
@@ -4805,7 +5209,10 @@ export const useVault = create<VaultState>((set, get) => ({
       return summary
     } catch (err) {
       // 磁盘可能已变、DB 没变 → 明确告诉用户不要重扫（下次启动会重试/可回滚）
-      set({ notice: `材质大类合并失败：${err instanceof Error ? err.message : String(err)}` })
+      get().setNotice(
+        `材质大类合并失败：${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      )
       return EMPTY_MERGE_SUMMARY
     } finally {
       set({ materialMergeBusy: false })
@@ -4987,6 +5394,213 @@ export const useVault = create<VaultState>((set, get) => ({
   },
   closeCategoryPicker: () => set({ categoryPickerIds: null }),
 
+  // ── 「重新归类为…」（2026-12-02）──────────────────────────────────────
+  openReclassify(ids) {
+    const unique = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.length > 0)))
+    if (unique.length === 0) return
+    // 打开时清掉上一次的忙碌态（极端情况：上一次卡在 IPC 里，这里不阻塞新一次）
+    set({ reclassifyIds: unique })
+  },
+  closeReclassify: () => set({ reclassifyIds: null }),
+
+  async previewReclassify(ids, choice) {
+    const idSet = new Set(ids)
+    const targets = get().assets.filter((a) => idSet.has(a.id))
+    if (targets.length === 0) {
+      return { plan: mergePlans([]), sampleTarget: null }
+    }
+    // 按**解析出的目标 kind** 分组：一次 IPC 只收一个 toKind，而「材质」对贴图包与
+    // 材质预设包解析出的 kind 不同（`targetKindOf` 按主文件扩展名分流）。
+    const groups = splitByTargetKind(targets, choice)
+    const plans: ReclassifyPlan[] = []
+    for (const group of groups) {
+      const plan = await window.modvault
+        .planReclassify({ assets: group.assets, toKind: group.toKind })
+        .catch(() => null)
+      if (plan !== null) plans.push(plan)
+    }
+    const merged = mergePlans(plans)
+    // 示例路径取第一条"真的会搬"的（确认层用它给用户一个具体印象）
+    const sample = merged.items.find((it) => !it.skip)?.toRelFolder ?? null
+    return { plan: merged, sampleTarget: sample }
+  },
+
+  async reclassifyKind(ids, choice) {
+    // 入口（2026-12-03 起三处齐了）：资产网格右键 / 文件视图行右键（`FileContextMenu`）
+    // / 详情面板分类块下的「重新归类为…」。三处都只调 `openReclassify(ids)`，
+    // 编排与弹窗共用这一份实现 —— 新增入口时不要再写第二套。
+    if (get().reclassifyKindBusy) return
+    const idSet = new Set(ids)
+    const targets = get().assets.filter((a) => idSet.has(a.id) && !isDeletedAsset(a))
+    if (targets.length === 0) {
+      set({ reclassifyIds: null })
+      return
+    }
+    set({ reclassifyKindBusy: true })
+    try {
+      // ① 目录要变 → 先关掉指向这些资产的视图（同 `migrateLegacyKind` 的既有做法）
+      const touched = new Set(targets.map((a) => a.id))
+      const st = get()
+      if (st.folderViewAssetId !== null && touched.has(st.folderViewAssetId)) st.closeFolderView()
+      if (st.hdrPreviewAssetId !== null && touched.has(st.hdrPreviewAssetId)) st.closeHdrPreview()
+
+      // ② 预演（零写入）。`migratable === 0` = 全都在目标大类里 → 什么都不做
+      const groups = splitByTargetKind(targets, choice)
+      const plans: ReclassifyPlan[] = []
+      const plannedGroups: Array<{ toKind: AssetKind; assets: Asset[] }> = []
+      for (const group of groups) {
+        const plan = await window.modvault
+          .planReclassify({ assets: group.assets, toKind: group.toKind })
+          .catch(() => null)
+        if (plan === null) continue
+        plans.push(plan)
+        if (plan.migratable > 0) plannedGroups.push(group)
+      }
+      const merged = mergePlans(plans)
+      if (merged.migratable === 0) {
+        set({ reclassifyIds: null })
+        get().showNotice('这些素材已经在该大类里，无需改动')
+        return
+      }
+
+      // ③ 主进程搬盘（**先搬盘**）。某组整体失败（IPC 拒绝）→ 该组不写库，其余照常
+      const outcomes: ReclassifyOutcomeItem[] = []
+      for (const group of plannedGroups) {
+        const out = await window.modvault
+          .applyReclassify({ assets: group.assets, toKind: group.toKind })
+          .catch(() => null)
+        if (out === null) continue
+        outcomes.push(...out)
+      }
+
+      // ④ 写库：只处理"搬成功了"的项（`error` 有值 = 磁盘没动，索引也不许动；
+      //    `skipped` = 本来就没搬）。12 项字段清单由 `buildReclassifiedAsset` 负责，
+      //    **这里绝不再自己拼一份 put**。
+      const byId = new Map(targets.map((a) => [a.id, a]))
+      const now = Date.now()
+      const updated: Asset[] = []
+      for (const o of outcomes) {
+        if (o.error !== undefined || o.skipped) continue
+        const asset = byId.get(o.assetId)
+        if (asset === undefined) continue
+        updated.push(
+          buildReclassifiedAsset(
+            asset,
+            {
+              folder: o.folder,
+              name: o.name,
+              relFolder: o.relFolder,
+              category1: o.category1,
+              category2: o.category2,
+              toKind: o.toKind
+            },
+            now
+          )
+        )
+      }
+
+      if (updated.length > 0) {
+        try {
+          await db.assets.bulkPut(updated)
+        } catch (err) {
+          // ── 搬盘成功、写库失败：**必须补偿**，不能留"磁盘搬走了、索引还在原地" ──
+          // 补偿 = 按原 kind 再搬一次（apply 只动盘），然后把库写成**补偿后的磁盘现状**
+          // （而不是原来的记录）——这样两边至少是一致的。
+          // 已知代价：分类会被重跑成"未分类"一类，不再是原值；但比"索引指向一个
+          // 已经不存在的目录"好得多（那会让用户以为资产丢了）。
+          console.error('[reclassify] 写库失败，开始补偿搬回', err)
+          const restored = await revertReclassified(updated, byId)
+          if (restored.length > 0) {
+            // 补偿也把"库"写成补偿后的磁盘现状（保住用户字段），而不是原记录 ——
+            // 原记录指向的目录已经不在那儿了。分类会被重跑（已知代价）。
+            try {
+              await db.assets.bulkPut(restored)
+              const rById = new Map(restored.map((a) => [a.id, a]))
+              set((s) => ({ assets: s.assets.map((a) => rById.get(a.id) ?? a) }))
+              get().showNotice('写库失败，已把文件夹搬回原位（分类可能已重置，请核对一次）')
+            } catch {
+              get().showNotice('写库失败且无法回写，请重启软件，下次启动会重扫修正')
+            }
+          } else {
+            get().showNotice('写库失败，文件夹未能搬回，请重启软件，下次启动会重扫修正')
+          }
+          return
+        }
+        const updById = new Map(updated.map((a) => [a.id, a]))
+        set((s) => ({ assets: s.assets.map((a) => updById.get(a.id) ?? a) }))
+        // ── 插件快照（2026-12-02 拍板，第 8 个触发点）───────────────────────
+        // 为什么必须在这里上报：重新归类**真的搬了文件夹**，旧快照里的绝对路径立刻
+        // 变成死路径。用户在 SketchUp 插件里会看到条目还在、拖出来失败，而且他不会
+        // 知道是因为刚改了分类 —— 这个体验比"多跑一次索引"贵得多（索引重建是轻活）。
+        // 触发名复用 `manualRefresh`（不新增第七个触发名，插件侧白名单不用动）。
+        reportPluginSnapshot('manualRefresh')
+      }
+
+      // ⑤ 缩略图重生（先生成新、再通配删旧；无封面的在 `buildReclassifiedAsset`
+      //    里已置 `none` 交给补齐队列）。不 await：缩略图慢不该拖住结果条。
+      for (const a of updated) {
+        if (a.cover === undefined) continue
+        void regenThumbSweep(a.id, assetFileAbs(a.folder, a.cover))
+          .then((thumb) => {
+            const current = get().assets.find((x) => x.id === a.id)
+            if (current === undefined) return
+            commitAsset(set, { ...current, thumbPath: thumb.thumbPath, thumbStatus: thumb.thumbStatus })
+            // 球图域：封面缩略图只是**临时兜底**，接着把这颗球渲出来。
+            // （上面的 commitAsset 会把 thumbPath 写成封面缩略图 → `ballThumbIsFresh` 为假，
+            //  这里补一次入队；`ballAttempted` 是"同一期望名只试一次"的防抖闸，重建属于
+            //  显式用户动作，值得再试一次 —— 与 `commitCover` 里那句同款。）
+            const after = get().assets.find((x) => x.id === a.id)
+            if (after !== undefined && ballThumbTarget(after) !== null && !ballThumbIsFresh(after)) {
+              ballAttempted.delete(after.id)
+              enqueueBallThumb(after)
+            }
+          })
+          .catch(() => undefined)
+      }
+
+      // ⑤' 旧球图缓存清理（2026-12-03，P1「`ballThumb*` 缓存清理」）。
+      //
+      // **缓存键的构成决定这里要不要删**：球图文件名 = `<id>-<hash(槽位, 非默认参数, 非球面形态)>.png`
+      // —— **kind 不在键里**。所以 `texture → hdri` 之后那张球图文件名依然成立、文件依然在盘上，
+      // 不会有任何判据把它判成"过期"。`buildReclassifiedAsset` 已经在写库前把
+      // `thumbPath`/`thumbStatus` 作废（那个 bug 的正解），这里补的是**磁盘清理**：
+      // 用 `deleteOneThumb`（精确删这一张，绝不通配）把旧球图文件删掉，顺带删掉同 id 的
+      // 旧封面缩略图也行 —— 但**只删这一张**，因为通配删会连同排队中的新图一起删。
+      // 清理失败**绝不阻断迁移**（文件留着最多占几 KB，下次 pruneThumbs 会收）。
+      for (const a of updated) {
+        const before = byId.get(a.id)
+        if (before === undefined) continue
+        const old = before.thumbPath
+        if (old === undefined || old.length === 0) continue
+        const wasBallKind = before.kind === 'texture' || before.kind === 'material'
+        const isBallKind = a.kind === 'texture' || a.kind === 'material'
+        if (!wasBallKind || isBallKind) continue
+        const del = window.modvault?.deleteOneThumb
+        if (typeof del !== 'function') continue
+        void del
+          .call(window.modvault, a.id, old)
+          .then((ok) => {
+            if (!ok) warnReclassifyCleanup(a.id, old, 'deleteOneThumb 返回 false')
+          })
+          .catch((err: unknown) => warnReclassifyCleanup(a.id, old, err))
+      }
+
+      // ⑥ 汇总（改名一定要说：改名后用户在原路径找不到那个资产）
+      const renamed = outcomes.filter(
+        (o) => o.error === undefined && !o.skipped && o.renamed
+      ).length
+      const failedCount = outcomes.filter((o) => o.error !== undefined).length
+      let notice = `已重新归类 ${updated.length} 项到「${reclassifyChoiceLabel(choice)}」`
+      if (renamed > 0) notice += `，${renamed} 项因重名改名`
+      if (failedCount > 0) notice += `，${failedCount} 项失败`
+      if (merged.categoryReset > 0) notice += '，分类已按新大类重置'
+      set({ reclassifyIds: null })
+      get().showNotice(notice)
+    } finally {
+      set({ reclassifyKindBusy: false })
+    }
+  },
+
   openRenameDialog: (ids) => {
     // `dedupeIds` 已在选择逻辑里用同一份实现：空数组 / 全空串 → 不弹空窗
     const unique = dedupeIds(Array.isArray(ids) ? ids : [])
@@ -5031,7 +5645,7 @@ export const useVault = create<VaultState>((set, get) => ({
 
     const res = await window.modvault.renameFolders(plan).catch(() => null)
     if (!res) {
-      set({ notice: `重命名失败：主进程无响应（${plan.length} 个资产均未改动）` })
+      get().setNotice(`重命名失败：主进程无响应（${plan.length} 个资产均未改动）`, 'error')
       return { renamed: 0, failed: plan.length, skipped, rolledBack: false }
     }
 
@@ -5096,17 +5710,18 @@ export const useVault = create<VaultState>((set, get) => ({
     if (skipped > 0) notice += `，跳过 ${skipped} 条（名称未变）`
     if (res.rolledBack) notice += '。磁盘已回滚，所有文件保持原名'
     else if (updated.length === 0 && firstReason) notice += `：${firstReason}`
-    set({ notice })
+    // 有失败项 → 红叉（部分成功也算：用户看到的失败需要被注意到）
+    get().setNotice(notice, failed > 0 ? 'error' : 'info')
 
     return { renamed: updated.length, failed, skipped, rolledBack: res.rolledBack, reason: firstReason }
   },
 
-  setNotice: (n) => {
+  setNotice: (n, level = 'info') => {
     // 不再把消失计时器留给视图：直接交给状态层运行时（换新 id + 绝对到期时间）。
     if (n === null) noticeRuntime.dismiss()
-    else noticeRuntime.show(n)
+    else noticeRuntime.show(n, level)
   },
-  showNotice: (text) => noticeRuntime.show(text),
+  showNotice: (text, level = 'info') => noticeRuntime.show(text, level),
   dismissNotice: () => {
     // 先用纯函数把 store 的「文案 + 元数据」还原成结构化 state 做一道空值守卫；
     // 真正的 id 校验 / 计时器清理 / 队列续排全在 runtime 里（组件不持有任何计时器）。
@@ -5144,7 +5759,19 @@ export const useVault = create<VaultState>((set, get) => ({
   async rescan(opts) {
     const force = opts?.force === true
     const localAssets = get().assets
-    const { assets: scanned, ignored } = await window.modvault.rescan()
+    /*
+     * 用户定案的大类锁（2026-12-02 拖放路由，docs/65 §1.3）。
+     *
+     * 只传 `kindLocked === true` 的记录：那是用户亲手在「重新归类为…」里选的结论。
+     * 主进程按**小写路径**建表；被锁但磁盘目录已搬走的会在 `droppedLocks` 里回传，
+     * 由下面清锁 —— 锁不是"永远有效"，它绑定的是"这个目录里的大类"。
+     */
+    const kindLocks: Array<[string, string]> = localAssets
+      .filter((a) => a.kindLocked === true && typeof a.folder === 'string' && a.folder.length > 0)
+      .map((a) => [a.folder, a.kind] as [string, string])
+    const { assets: scanned, ignored, droppedLocks } = await window.modvault.rescan(
+      kindLocks.length > 0 ? kindLocks : undefined
+    )
 
     // ── 安全守卫 ①：扫描结果为空但索引里有资产 → 一律中止 ──────────────
     // 典型事故：切库时选错目录（空目录 / 盘符根）→ 主进程返回 [] → 旧实现把索引全删。
@@ -5302,6 +5929,22 @@ export const useVault = create<VaultState>((set, get) => ({
     // 软删记录原样放回（磁盘上在 `.trash/` 里，索引里也必须还在）
     merged.push(...trashedRecords)
 
+    // ── 失锁回收（2026-12-02 拖放路由）────────────────────────────────────
+    // 主进程发现"锁说 X、磁盘目录已经不在 X 下"时，会按磁盘重新归类并把 relFolder
+    // 回传（`droppedLocks`）。这里必须把那把**已经失效的锁**清掉：
+    // 留着它，下一次写档还会把它当"用户定案"传上去，白跑一轮判定；更要紧的是
+    // 用户会一直以为那条资产"锁着"，而实际上它早就跟着磁盘走了。
+    let droppedLockCount = 0
+    if (droppedLocks !== undefined && droppedLocks.length > 0) {
+      const dropSet = new Set(droppedLocks)
+      for (let i = 0; i < merged.length; i += 1) {
+        const rec = merged[i]!
+        if (rec.kindLocked !== true || !dropSet.has(rec.relFolder)) continue
+        merged[i] = { ...rec, kindLocked: undefined }
+        droppedLockCount += 1
+      }
+    }
+
     // ── 安全守卫 ②：一次要删掉超过一半（且数量显著）→ 中止 ────────────
     // 覆盖"切到一个只有几个文件的新目录"：scanned 不为 0，但大部分旧记录要被删。
     // 阈值取 gone > 10 是为了不干扰小库的正常删除（如 2 个里删 1 个）。
@@ -5392,6 +6035,13 @@ export const useVault = create<VaultState>((set, get) => ({
       const depth = ignored.filter((e) => e.reason === 'depth').length
       const notDir = ignored.length - depth
       set({ notice: `重扫完成，${ignored.length} 个目录结构异常已跳过（${depth} 个深度不符、${notDir} 个位置是文件）` })
+    }
+    // 失锁也要说一声：用户是在资源管理器里手工搬的目录，软件这边"锁静默失效"
+    // 会让他以为纠正还生效（下次重扫又变回去）。
+    if (droppedLockCount > 0) {
+      get().showNotice(
+        `${droppedLockCount} 个资产的大类锁定已失效（目录已被移出原板块），已按磁盘目录重新归类`
+      )
     }
     return { aborted: null, scanned: scanned.length, removed: goneIds.length } satisfies RescanOutcome
   },
@@ -5628,7 +6278,7 @@ export const useVault = create<VaultState>((set, get) => ({
           .setCoverImage({ assetId: id, folder: asset.folder, ...input })
           .catch(() => null)
         if (!res) {
-          set({ notice: '封面设置失败：仅支持 PNG/JPEG 且不超过 20MB 的图片' })
+          get().setNotice('封面设置失败：仅支持 PNG/JPEG 且不超过 20MB 的图片', 'error')
           return false
         }
         // 新封面文件进 files / 体积 + coverSource='manual' + 缩略图重生，全部在 commitCover 里；
@@ -6808,10 +7458,14 @@ export const useVault = create<VaultState>((set, get) => ({
 // ④ 队列最后一条到点也会清空；`dismissNotice()` 给气泡一个手动关闭出口。
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 状态层 → store 的唯一出口：结构化 notice 拆回「文案 + 元数据」两个字段。 */
+/**
+ * 状态层 → store 的唯一出口：结构化 notice 拆回「文案 + 元数据 + 级别」三个字段。
+ *
+ * 三者**同一次 setState 写入**：级别若分开写，就会出现「红叉 + 成功文案」的中间态。
+ */
 function emitNoticeState(next: NoticeState): void {
   const { text, meta } = splitNotice(next)
-  useVault.setState({ notice: text, noticeMeta: meta })
+  useVault.setState({ notice: text, noticeMeta: meta, noticeLevel: noticeLevelOf(next) })
 }
 
 /**
@@ -7286,7 +7940,7 @@ async function renderBallThumbFor(asset: Asset): Promise<void> {
     // 无 GPU / 贴图被 CORS 拦 / 上下文创建失败 → 退化为封面缩略图（有封面才有得退）
     if (!asset.cover || asset.thumbStatus === 'ready') return
     const coverAbs = assetFileAbs(asset.folder, asset.cover)
-    const thumbPath = await window.modvault.ensureThumb(asset.id, coverAbs).catch(() => null)
+    const thumbPath = await safeEnsureThumb(asset.id, coverAbs)
     const current = useVault.getState().assets.find((a) => a.id === asset.id)
     if (!current) return
     commitAsset(useVault.setState, {
@@ -7588,7 +8242,32 @@ export async function repairStaleBallThumbs(): Promise<number> {
  * ⚠️ 导出仅供 `tests/ballCache.test.ts`（docs/12 §6.4）验证 §4.3 竞态守卫——
  * 运行时调用路径不变（init / rescan 仍是 `void ensureMissingThumbs()`）。
  */
+/**
+ * 取缩略图的安全包装：**通道缺失时返回 null**，而不是在 `undefined(...)` 上抛 TypeError。
+ *
+ * 防的是 preload 与主进程版本不匹配（同包发布不会发生；将来若做热更新渲染层 / 灰度换
+ * preload，这就是第一个炸的点）。这几处都是 floating promise，抛出来是**未捕获的异步错误**：
+ * 界面照常、测试可能仍全绿，只在日志里留一条 —— 这种静默失败比红着的测试贵得多。
+ */
+function safeEnsureThumb(id: string, coverAbs: string | null): Promise<string | null> {
+  const api = window.modvault
+  if (typeof api?.ensureThumb !== 'function') return Promise.resolve(null)
+  return api.ensureThumb(id, coverAbs).catch(() => null)
+}
+
 export async function ensureMissingThumbs(): Promise<void> {
+  /*
+   * 通道可用性守卫（2026-12-02）。
+   *
+   * 为什么需要：本函数是**floating promise**（调用点是 `void ensureMissingThumbs()`），
+   * 一旦 `window.modvault.ensureThumb` 不存在，`runThumbBatch` 里的
+   * `window.modvault.ensureThumb(...).catch(...)` 会在 `.catch` 上抛 TypeError ——
+   * 那是**未捕获的异步错误**：界面照常、测试甚至可能显示全绿，只在日志里留一条。
+   *
+   * 什么情况下会不存在：preload 与主进程**版本不匹配**（同包发布时不会，但将来若做
+   * "热更新渲染层 / 灰度换 preload"，这就是第一个炸的点）。一行 typeof 把这条路堵死。
+   */
+  if (typeof window.modvault?.ensureThumb !== 'function') return
   // 一轮只处理 120 条（防打爆 IPC），但**跑完要接力**：直到没有候选或本轮零进展。
   // 见 `ENSURE_THUMB_MAX_ROUNDS` 的注释（重装后几百张缺图不该只补前 120 张）。
   for (let round = 0; round < ENSURE_THUMB_MAX_ROUNDS; round += 1) {
@@ -7625,7 +8304,7 @@ async function runThumbBatch(): Promise<number> {
     if (!current || !current.cover || current.thumbStatus === 'ready') continue
     thumbAttempted.add(a.id)
     const coverAbs = assetFileAbs(current.folder, current.cover)
-    const thumbPath = await window.modvault.ensureThumb(a.id, coverAbs).catch(() => null)
+    const thumbPath = await safeEnsureThumb(a.id, coverAbs)
     const state = store.getState()
     const latest = state.assets.find((x) => x.id === a.id)
     if (!latest) continue // 等待期间被删

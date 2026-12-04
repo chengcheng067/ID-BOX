@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { readHead, safeJoin, walkFiles } from './fsutil'
-import { kindFromFolderName, pickCover, primaryKind } from '../shared/classify'
+import { kindFromFolderName, kindsUnderKindFolder, pickCover, primaryKind } from '../shared/classify'
 import { baseNameOf, composeRelFolder, dedupeKeyOf, zhimoIdFromSources } from '../shared/naming'
 import { parseSkpVersion, SKP_HEAD_BYTES } from '../shared/skpVersion'
 import { parseMaterialMetaJsonText } from './materialMeta'
@@ -47,6 +47,20 @@ export interface RescanOptions {
    * `relPath` 为相对库根的 posix 路径。
    */
   onIgnored?: (relPath: string, reason: IgnoredReason) => void
+  /**
+   * 用户定过案的大类锁（`asset:reclassify` 写的 `kindLocked`，2026-12-02 拖放路由）。
+   *
+   * - key = 资产目录**绝对路径的小写**（Windows 大小写不敏感；渲染层建表时统一小写）
+   * - value = 用户选定的 kind
+   *
+   * 语义只有一条（docs/65 §1.3）：**磁盘大类目录是"位置"的唯一权威，锁只否决"内容判定"，
+   * 不否决目录位置。** 锁说 `hdri`、而目录已经被用户（在资源管理器里）搬到 `材质/` 下时，
+   * 无条件听锁会造出 `kind=hdri` + `relFolder=材质/…` 的僵尸记录 —— 那正是
+   * `kindMigrate.ts` 文件头点名的一类不一致（只是方向反过来）。所以锁要先过
+   * `kindsUnderKindFolder(磁盘目录名)` 的兼容性判定；不兼容就按磁盘重新归类，并把
+   * 该 relFolder 记进 `RescanResult.droppedLocks`，由渲染层清掉那把失效的锁。
+   */
+  kindLocks?: ReadonlyMap<string, AssetKind>
 }
 
 /**
@@ -150,6 +164,8 @@ export async function rescanLibrary(libraryDir: string, opts?: RescanOptions): P
     onIgnored(relPath, reason)
   }
   const assets: Asset[] = []
+  /** 被锁住但磁盘目录已不在该大类下的资产（relFolder），回传给渲染层清锁（见 RescanOptions.kindLocks） */
+  const droppedLocks: string[] = []
   const base = path.resolve(libraryDir)
 
   // 📌 兼容性设计（docs/14 §2.6）：这里**不校验**顶层目录名是否属于 `KIND_FOLDER`，
@@ -207,10 +223,22 @@ export async function rescanLibrary(libraryDir: string, opts?: RescanOptions): P
           await fillImageSizes(folder, files)
 
           const detected = primaryKind(files)
+          const relFolder = composeRelFolder(kindFolderName, cat1, cat2, name)
+          // ── 用户定案的大类锁（2026-12-02 拖放路由，docs/65 §1.3）──────────
+          // 锁只否决**内容判定**，不否决**目录位置**：锁说 hdri 而磁盘目录已被搬到
+          // `材质/` 下时，无条件听锁会造出 `kind=hdri` + `relFolder=材质/…` 的僵尸记录。
+          // 所以先做兼容性判定（这个大类目录下是否允许该 kind），不兼容就丢锁并上报。
+          const lock = opts?.kindLocks?.get(folder.toLowerCase())
+          const lockApplies = lock !== undefined && kindsUnderKindFolder(kindFolderName).has(lock)
+          if (lock !== undefined && !lockApplies) droppedLocks.push(relFolder)
           // kind 由**内容**决定；只有内容完全判不出（'other'）时才用目录名反查兜底。
           // 「材质」目录无法反解出唯一 kind → fallbackKindOf 给 'texture'（docs/14 §2.1）。
-          const kind = detected !== 'other' ? detected : fallbackKindOf(kindFolderName)
-          const relFolder = composeRelFolder(kindFolderName, cat1, cat2, name)
+          // 锁命中时直接采用锁定值（`files[].kind` 仍是按扩展名算的，重归类时由渲染层整体重算）。
+          const kind = lockApplies
+            ? lock
+            : detected !== 'other'
+              ? detected
+              : fallbackKindOf(kindFolderName)
 
           const coverPick = pickCover(files)
 
@@ -287,5 +315,5 @@ export async function rescanLibrary(libraryDir: string, opts?: RescanOptions): P
       }
     }
   }
-  return { assets, ignored }
+  return { assets, ignored, ...(droppedLocks.length > 0 ? { droppedLocks } : {}) }
 }

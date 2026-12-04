@@ -1,4 +1,4 @@
-import type { AssetFile, AssetKind, CoverSource } from './types'
+import type { AssetFile, AssetKind, CoverSource, ReclassifyChoice } from './types'
 import { MODEL_KIND_MEMBERS } from './modelFormat'
 import {
   findPbrSlotInStem,
@@ -582,4 +582,56 @@ export function isKindFolderName(name: string): boolean {
   if (!name) return false
   for (const folder of Object.values(KIND_FOLDER)) if (folder === name) return true
   return Object.prototype.hasOwnProperty.call(LEGACY_KIND_FOLDER, name)
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * 2026-12-02 拖放路由 · 两个共享纯函数（docs/64 §5.3、docs/65 §3.5）
+ *
+ * 唯一用户是「重新归类为…」这条纠错通道，但都放在 shared：
+ * ① 判据（目录 ↔ kind 的兼容性、板块 → kind 的分流）必须与 `rescan` 同源，
+ *    放渲染层就会出现"UI 说能锁、重扫说不能"的分裂；
+ * ② 纯函数，主进程与渲染层都能直接测（`tests/dropRoute.test.ts`）。
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * 某个**大类目录名**下允许出现的 kind 集合（`kindLocked` 的兼容性判据）。
+ *
+ * 判据只有一句：**磁盘大类目录是"位置"的唯一权威，锁只否决"内容判定"，不否决目录位置。**
+ * 锁说 `hdri`、而磁盘目录在 `材质/` 下时，无条件听锁会造出 `kind=hdri` + 目录在 `材质/`
+ * 的僵尸记录（`kindMigrate.ts` 文件头点名的那类不一致，只是方向反过来）。
+ *
+ * 真值（都与重扫的既有口径对齐，改这里等于改重扫语义）：
+ * - `'材质'` → `{texture, material}`：两个 kind 共用一个目录（docs/14 §2.1），
+ *   所以锁着 `material` 的资产待在 `材质/` 下是**兼容**的，不该被丢锁；
+ * - `'贴图' / '材质预设'`（历史别名）→ 各自唯一 kind：老库里目录还没改名时锁仍应生效，
+ *   否则升级后用一次重扫就把用户定案全冲掉；
+ * - 空串 / 未知目录 → `{'other'}`：与 `kindFromFolderName` 的兜底一致（未知顶层 = 其他）。
+ */
+export function kindsUnderKindFolder(dirName: string): ReadonlySet<AssetKind> {
+  const single = kindFromFolderName(dirName)
+  if (single !== null) return new Set<AssetKind>([single])
+  // 只有"被多个 kind 共用"的目录（当下仅「材质」）会走到这里
+  const shared = (Object.entries(KIND_FOLDER) as Array<[AssetKind, string]>)
+    .filter(([, folder]) => folder === dirName)
+    .map(([kind]) => kind)
+  return new Set<AssetKind>(shared)
+}
+
+/**
+ * 「重新归类为…」的四个选项 → 真正的 `AssetKind`。
+ *
+ * 唯一的语义差在**「材质」板块**：它是 `texture`（贴图）与 `material`（材质预设）
+ * 两个 kind 的合并显示（`KIND_GROUP_MEMBERS`），落到哪个只能看**包里的主文件**：
+ * - 主文件是 `.vismat / .mat / .ies / .sbsar…`（`EXT_KIND` 判 `material`）→ `material`；
+ * - 其余（判不出 / 主文件是模型而包里带贴图）→ `texture`。
+ *
+ * 为什么默认落到 `texture`：用户点「材质」多是想把一张贴图或一个贴图包归到材质板块；
+ * `material` 是"材质预设"这种特定格式，误判它会连带图标与能力一起变（少而明确的一类），
+ * 落 `texture` 的错法更轻。
+ */
+export function targetKindOf(choice: ReclassifyChoice, files: AssetFile[]): AssetKind {
+  if (choice !== 'texture') return choice
+  const primary = pickPrimaryFile(files)
+  if (primary === undefined) return 'texture'
+  return kindOfExt(primary.ext) === 'material' ? 'material' : 'texture'
 }

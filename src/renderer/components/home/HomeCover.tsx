@@ -379,6 +379,18 @@ export function HomeCover(props: {
    * 管理器里操作的用户留一条路。双击不经过它。
    */
   onRevealPinned: (id: string) => void
+  /**
+   * 右键钉选卡「在新标签页打开」（TODO-15 T04 · docs/67 §3.1）：应用内新建浏览此
+   * pin 根层的标签并激活（openTab 纯函数；上限 notice / no-pin 口径在 App 唯一
+   * 新建入口里）。与双击（onOpenPinned）的区别：双击复用已有该 pin 的标签吗？——
+   * 否，两条路都新建（同一路径多开已拍板），这里只是入口位置不同。
+   */
+  onOpenPinnedInNewTab: (id: string) => void
+  /**
+   * 已达标签上限（`tabs.length >= MAX_PINNED_TABS`）：钉选卡菜单「在新标签页打开」
+   * 置灰 + title 说明（T04 · docs/67 §6.4 上限口径：置灰 + 解释，不硬拦不弹窗）。
+   */
+  newTabBlocked: boolean
   /** 右键钉选卡「从快速访问移除」→ 只删 Settings 键，绝不删磁盘目录 */
   onRemovePinned: (id: string) => void
   /** 右键钉选卡「左移 / 右移」→ 交换相邻两个钉选（数组顺序即 order） */
@@ -412,6 +424,8 @@ export function HomeCover(props: {
     folderWallpapers,
     onOpenPinned,
     onRevealPinned,
+    onOpenPinnedInNewTab,
+    newTabBlocked,
     onRemovePinned,
     onMovePinned,
     onAddPinned,
@@ -1154,6 +1168,9 @@ export function HomeCover(props: {
     return homePinnedMenuItems({
       // v1.2 反馈批 B：菜单项「在资源管理器中打开」走 onRevealPinned（home:pinnedOpen 兜底出口）；
       // 双击卡片走 onOpenPinned（应用内浏览）—— 两条路互不借用。
+      // T04（docs/67 §3.1）：新增第 1 项「在新标签页打开」= 应用内新建标签并激活。
+      onOpenInNewTab: () => onOpenPinnedInNewTab(menu.id),
+      newTabBlocked,
       onOpen: () => onRevealPinned(menu.id),
       onMoveLeft: () => onMovePinned(menu.id, -1),
       onMoveRight: () => onMovePinned(menu.id, 1),

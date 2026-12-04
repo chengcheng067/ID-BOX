@@ -30,24 +30,34 @@ const codeOnly = (src: string): string =>
 
 const queueCode = (): string => codeOnly(read(QUEUE))
 
-/** 取出定位那一层的 class 串（`fixed ...` 那个 div），断言限定在它上面，避免全文件误判 */
+/**
+ * 取出队列**外层容器**的 class 串（2026-12-03 起它是 `BottomStackItem` 的第一个子 div）。
+ * 断言限定在它上面，避免全文件误判（卡片、按钮的 class 也含 flex / gap 之类）。
+ */
 function anchorClassName(): string {
   const code = queueCode()
-  const at = code.indexOf('fixed ')
+  const at = code.indexOf('<BottomStackItem')
   if (at < 0) return ''
-  const start = code.lastIndexOf('className="', at)
-  const end = code.indexOf('"', at)
+  const start = code.indexOf('className="', at)
+  const end = code.indexOf('"', start + 'className="'.length)
   if (start < 0 || end < 0) return ''
   return code.slice(start + 'className="'.length, end)
 }
 
-describe('导入队列居中：left-1/2 + -translate-x-1/2 成对出现', () => {
-  it('定位层同时有 left-1/2 与 -translate-x-1/2（只写 left-1/2 会右边溢出半屏）', () => {
+/** 底部堆叠列的宿主（定位与 z 都在那边，2026-12-03 起统一） */
+const STACK = (): string =>
+  codeOnly(fs.readFileSync(new URL('../src/renderer/components/BottomStack.tsx', import.meta.url), 'utf-8'))
+
+describe('导入队列居中：居中由底部堆叠列统一负责', () => {
+  it('队列自己不再定位，投进堆叠列（left-1/2 + -translate-x-1/2 搬到 BottomStack）', () => {
     const cls = anchorClassName()
     expect(cls).not.toBe('')
-    expect(cls).toContain('left-1/2')
-    expect(cls).toContain('-translate-x-1/2')
-    expect(cls).toContain('fixed')
+    // 2026-12-03：定位统一到 BottomStack（六件底部浮层同一列），队列只声明自己的 order
+    expect(queueCode()).toContain('<BottomStackItem order={5}>')
+    expect(cls).not.toContain('fixed')
+    expect(cls).not.toContain('left-1/2')
+    expect(STACK()).toContain('left-1/2')
+    expect(STACK()).toContain('-translate-x-1/2')
   })
 
   it('right-4 已彻底移除（与 left 并存会让宽度被两边夹住）', () => {
@@ -72,8 +82,8 @@ describe('导入队列居中：left-1/2 + -translate-x-1/2 成对出现', () => 
     const code = queueCode()
     expect(code).not.toMatch(/style=\{\{[^}]*bottom/)
     expect(code).not.toMatch(/style=\{\{[^}]*left/)
-    // 定位一律走 class
-    expect(anchorClassName()).toContain('left-1/2')
+    // 位置一律由 class / 堆叠列决定
+    expect(anchorClassName()).toContain('w-[min(420px')
   })
 })
 
@@ -119,9 +129,13 @@ describe('刻意保留的两层指针结构（外层不挡网格点击）', () =
   })
 })
 
-describe('底部空间分配：队列让位给气泡，锚定 bottom-16', () => {
-  it('队列在 bottom-16（2026-11-13 拍板：气泡贴底 bottom-4，队列上移让位）', () => {
-    expect(anchorClassName()).toContain('bottom-16')
+describe('底部空间分配：队列改为堆叠列里的 order=5', () => {
+  it('队列在 BottomStackItem order={5}（2026-12-03：六件浮层同一列，按优先级排）', () => {
+    // 旧断言钉的是 `bottom-16`（气泡贴底 bottom-4 时给它让的位）。气泡抬到状态栏之上后，
+    // "让位"这件事由**列**完成 —— 队列不再需要知道别人的高度，所以改写这条断言。
+    expect(queueCode()).toContain('<BottomStackItem order={5}>')
+    expect(queueCode()).not.toContain('bottom-16')
+    expect(queueCode()).not.toContain('z-30')
   })
 
   it('没有改成动态 bottom / 计算值（会在底栏出现消失时抖动）', () => {
@@ -131,8 +145,11 @@ describe('底部空间分配：队列让位给气泡，锚定 bottom-16', () => 
     expect(code).not.toContain('bottom:')
   })
 
-  it('z-30 层级不变（不被网格/浮条盖住）', () => {
-    expect(anchorClassName()).toContain('z-30')
+  it('层级由堆叠列给（z-48），队列自己不再写 z', () => {
+    // 原来 z-30（低于气泡 z-48、高于网格）。进了同一列之后各自写 z 只会打架，
+    // 统一由容器 z-48 决定 —— 仍低于最底层弹窗 50。
+    expect(anchorClassName()).not.toContain('z-')
+    expect(STACK()).toContain('z-48')
   })
 })
 

@@ -727,7 +727,7 @@ export function TriageOverlay() {
           beginSwipe({ phase: 'out-confirm', dir: CONFIRM_DIR, asset: current, step: 'forward' })
         } else if (summary.failed > 0) {
           // 失败：**不飞**、停在这张，把 main 侧的失败原因说清楚（不吞）
-          setNotice('归类失败：目录移动未成功，请检查后再试')
+          setNotice('归类失败：目录移动未成功，请检查后再试', 'error')
           setBusy(false)
         } else {
           // skipped（已在目标分类）：仍然飞（用户确认了这张的归属），口径要准
@@ -737,7 +737,7 @@ export function TriageOverlay() {
       } catch (err) {
         // IPC reject（main 抛错）：与 failed 同口径，**不飞**、停在这张
         console.warn('[TriageOverlay] 归类失败：', err)
-        setNotice('归类失败：请求未完成，请重试')
+        setNotice('归类失败：请求未完成，请重试', 'error')
         setBusy(false)
       }
       // 不写 finally：成功分支的 `busy` 由 `finishSwipe` 解除（见函数头注释）

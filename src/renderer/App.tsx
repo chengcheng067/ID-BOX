@@ -5,7 +5,28 @@ import { Sidebar } from './components/Sidebar'
 import { Toolbar } from './components/Toolbar'
 import { HomeCover } from './components/home/HomeCover'
 import { PinnedFolderBrowser } from './components/home/PinnedFolderBrowser'
+import { PinnedTabs } from './components/home/PinnedTabs'
+import {
+  EMPTY_TABS,
+  MAX_PINNED_TABS,
+  activateTab,
+  activeTabOf,
+  closeTab,
+  cycleTab,
+  enterHomeView,
+  isOnlyTabOf,
+  livePinNameOf,
+  newTabPinIdOf,
+  openTab,
+  patchTab,
+  shouldDiscardDropForViewChange,
+  viewAnchorOf,
+  type DropViewAnchor,
+  type PinnedBrowserSnapshot,
+  type PinnedTabsState
+} from './logic/pinnedTabs'
 import type { HomeFolderItem, HomeStatsData } from './components/home/HomeCover'
+import { isTypingTarget } from './logic/keyGuard'
 // V1.0 首页分步引导（docs/55 §2.3）：挂载条件与写位纯函数都在 HomeGuide 里，
 // App 只负责取版本 + 判定 + 与 HomeCover 同级挂一次。
 import { HomeGuide, shouldShowHomeGuide } from './components/home/HomeGuide'
@@ -17,6 +38,14 @@ import type { HomeSearchGroup, HomeSearchItem } from './components/home/HomeSear
 import { AssetGrid } from './components/AssetGrid'
 import { DetailPanel } from './components/DetailPanel'
 import { DropOverlay } from './components/DropOverlay'
+import { PinnedDropBar } from './components/home/PinnedDropBar'
+import { ReclassifyDialog } from './components/ReclassifyDialog'
+import { decideDrop, describeDropTarget, readDroppedItems, type DropZone } from './logic/dropRoute'
+import {
+  overlayTextOfZone,
+  planDropRun,
+  zoneKeyOf
+} from './logic/dropDispatch'
 import { ImportQueue } from './components/ImportQueue'
 import { SettingsDialog } from './components/SettingsDialog'
 import { NewProjectWizard } from './components/home/NewProjectWizard'
@@ -29,6 +58,7 @@ import { CloseAskDialog } from './components/CloseAskDialog'
 // 它自己管 Esc 层与 z-index，全应用只挂这一个实例（与其它 Modal 同级）。
 import { PackageDialog } from './components/PackageDialog'
 import { NoticeToast } from './components/NoticeToast'
+import { BottomStackProvider } from './components/BottomStack'
 import { CategoryPicker } from './components/CategoryPicker'
 import { RenameDialog } from './components/RenameDialog'
 import { ColorTagPicker } from './components/MarkControls'
@@ -372,6 +402,8 @@ export default function App() {
   const init = useVault((s) => s.init)
   const ready = useVault((s) => s.ready)
   const importPaths = useVault((s) => s.importPaths)
+  /** 落点计划的唯一执行入口（store 里，三个入口共用） */
+  const runDropPlan = useVault((s) => s.runDropPlan)
   const selectedId = useVault((s) => s.selectedId)
   const selectedIds = useVault((s) => s.selectedIds)
   const select = useVault((s) => s.select)
@@ -386,7 +418,22 @@ export default function App() {
   const assets = useVisibleAssets()
 
   const [view, setView] = useState<'grid' | 'list'>('grid')
-  const [dragging, setDragging] = useState(false)
+  /**
+   * 拖拽经过时的落点（null = 没有拖拽 / 落在已认领区）。
+   *
+   * 与旧的 `dragging: boolean` 的区别：遮罩现在要按落点分三档说话
+   * （导入 / 放入「目录名」/ 不能放在这里），布尔量不够表达。`hoverKeyRef` 是
+   * 去重用的签名 —— dragover 每秒几十次，落点没变就不 setState。
+   */
+  const [dropZone, setDropZone] = useState<DropZone | null>(null)
+  const hoverKeyRef = useRef('off')
+  const setHoverZone = useCallback((zone: DropZone | null): void => {
+    const key = zone === null ? 'off' : zoneKeyOf(zone)
+    if (key === hoverKeyRef.current) return
+    hoverKeyRef.current = key
+    setDropZone(zone)
+  }, [])
+
   const [settingsOpen, setSettingsOpen] = useState(false)
 
   // ── 中栏头「体积 / 时间」快速筛选（2026-10 用户反馈：从侧栏移到中栏头） ──
@@ -627,58 +674,157 @@ export default function App() {
     void init()
   }, [init])
 
-  // ── 全窗拖拽导入 ──
+  // ── 全窗拖拽：**落点分派**（2026-12-02 拖放路由，docs/64 §2 / docs/65 §4.1）──
+  //
   // 两类**非导入**拖拽必须在这里被识别出来，否则会走「拖包导入」链路：
   // ① 应用内归类拖拽（抓手 → 左栏）：有自定义 MIME `application/x-idbox-asset`；
   // ② 卡片拖出到建模软件（`webContents.startDrag` 的 OLE 拖拽被 OS 回放到本窗口）：
   //    `types` 只有 `['Files']`，与「从资源管理器拖文件进来」**长得一模一样**，
   //    唯一信号是 `dragOut.ts` 的时间窗标记（OLE 期间没有 DOM 事件可用来清标志）。
   //
-  // ⚠️ 时间窗只用于**不显示导入遮罩**，不用来跳过 preventDefault —— 否则用户在拖出后
+  // ⚠️ 时间窗只用于**不显示遮罩**，不用来跳过 preventDefault —— 否则用户在拖出后
   //    10 秒内从资源管理器拖入真文件时会因为「没人 preventDefault 过 dragover」而收不到
   //    drop，合法导入被静默吞掉。真正的防回灌在 onDrop 的**库内路径过滤**（A 层）。
+  //
+  // ⚠️ **这是本文件唯一读 `shiftKey` 的地方**（PRD §6 决策 2）：只在 drop 那一刻读，
+  //    不用全局 keydown 状态 —— 拖拽期间用户完全可能松开 Shift，那一秒的状态才是意图。
+  //
+  // ── T05（docs/67 §4.3/§4.4）拖拽锚点 + 拖拽活动标志 ──
+  // `dragViewAnchorRef`：外部拖入**首帧**（dragenter depth 0→1）锚定当前视图身份
+  //   （首页 = home / 标签 = tabId），drop 时用 shouldDiscardDropForViewChange 判
+  //   "中途切过视图就丢弃"。**只在 depth 0→1 记一次**——dragover 逐帧刷新会把"起点"洗掉。
+  // `dragActive`：state 供标签栏渲染 disabled；ref 供 keydown 同步判定（§4.4 ⚠️：
+  //   keydown 闭包不能吃渲染闭包里的旧值，必须读 ref 的"此刻"值）。
+  // `pinnedTabsRef`：拖拽监听闭包读"最新标签态"用（渲染期赋值的既有 ref 模式；
+  //   state 本体在下方 v1.1 标签段声明，此处先立 ref，赋值跟在 useState 之后）。
+  const dragActiveRef = useRef(false)
+  const dragViewAnchorRef = useRef<DropViewAnchor | null>(null)
+  const pinnedTabsRef = useRef<PinnedTabsState>(EMPTY_TABS)
+  const [dragActive, setDragActive] = useState(false)
   useEffect(() => {
     let depth = 0
     const isAssignDrag = (e: DragEvent): boolean => hasAssetDragPayload(e.dataTransfer?.types)
-    const isInternalDragOutEvent = (): boolean => isInternalDragOut()
+
+    /**
+     * 拖拽经过：算出"现在悬在哪个落点"→ 更新遮罩。
+     *
+     * 两个细节：
+     * - **按落点签名去重**：dragover 每秒几十次，不过滤就是每帧一次 App 级 setState
+     *   （整棵树重渲染，几百行列表直接掉帧）；
+     * - **已认领区不显示全窗遮罩**：封面区 / 模板编辑器 / 归类抓手自己会给出反馈，
+     *   再叠一层"松手即导入"就是在骗用户。
+     */
+    const syncHover = (e: DragEvent): void => {
+      const desc = describeDropTarget(e.target)
+      if (desc.claimed) {
+        setHoverZone(null)
+        // 已认领区：光标交给认领者（它自己会给反馈），这里不假装"能放"
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'none'
+        return
+      }
+      const zone: DropZone = desc.target ?? { kind: 'chrome' }
+      setHoverZone(zone)
+      /*
+       * 光标反馈（PRD 验收：拖到回收站/库目录要显示**禁止光标**）。
+       * `dropEffect` 是唯一能让系统光标变化的手段：
+       * - 拒 → `none`（系统禁止标记）；
+       * - 钉选落点 → 按 Shift 在 copy / move 之间切（用户松手前就能看出会发生什么，
+       *   这也是"Shift 是隐藏手势"的第二个提示位）；
+       * - 导入 → `copy`（既有行为）。
+       */
+      if (e.dataTransfer) {
+        const reject = overlayTextOfZone(zone).tone === 'reject'
+        if (reject) e.dataTransfer.dropEffect = 'none'
+        else if (zone.kind === 'pin-card' || zone.kind === 'pin-browser' || zone.kind === 'pin-entry') {
+          e.dataTransfer.dropEffect = e.shiftKey ? 'move' : 'copy'
+        } else e.dataTransfer.dropEffect = 'copy'
+      }
+    }
+
     const onEnter = (e: DragEvent) => {
       e.preventDefault()
-      if (isAssignDrag(e) || isInternalDragOutEvent()) return
+      if (isAssignDrag(e) || isInternalDragOut()) return
+      // T05：depth 0→1 = 本次外部拖入的首帧，锚定起点视图 + 置活动标志
+      if (depth === 0) {
+        dragViewAnchorRef.current = viewAnchorOf(pinnedTabsRef.current)
+        dragActiveRef.current = true
+        setDragActive(true)
+      }
       depth++
-      setDragging(true)
+      syncHover(e)
     }
     const onOver = (e: DragEvent) => {
       // 归类拖拽由左栏节点自己接管；其余拖拽都要 preventDefault，drop 才会来
       if (isAssignDrag(e)) return
       e.preventDefault()
+      if (isInternalDragOut()) return
+      syncHover(e)
     }
     const onLeave = (e: DragEvent) => {
       e.preventDefault()
-      if (isAssignDrag(e) || isInternalDragOutEvent()) return
+      if (isAssignDrag(e) || isInternalDragOut()) return
       depth--
-      if (depth <= 0) setDragging(false)
+      if (depth <= 0) {
+        depth = 0
+        setHoverZone(null)
+        // T05：拖拽离开窗口（用户取消/拖到别的应用）→ 复位锚点与活动标志
+        dragViewAnchorRef.current = null
+        dragActiveRef.current = false
+        setDragActive(false)
+      }
     }
     const onDrop = (e: DragEvent) => {
-      // 归类拖拽：左栏 onDrop 已处理（并 stopPropagation），这里绝不能再当导入
+      // ① 归类拖拽：左栏 onDrop 已处理（并 stopPropagation），这里绝不能再当导入
       if (isAssignDrag(e)) return
+      // ② 收尾：preventDefault（落点内才有后续）+ 复位遮罩 + 清内部拖出的时间窗
+      //    + 取出并清空拖拽锚点 / 活动标志（T05 §4.3 ②：无论后续丢不丢，先复位）
       e.preventDefault()
       depth = 0
-      setDragging(false)
-      // 一次 drop = 上一个拖拽手势已结束 → 立刻清掉内部拖出的时间窗，
-      // 否则紧接着的外部拖入会在这 10 秒里没有「松手即导入」遮罩（导入本身仍然正常）
+      setHoverZone(null)
       resetInternalDragOut()
+      const anchor = dragViewAnchorRef.current
+      dragViewAnchorRef.current = null
+      dragActiveRef.current = false
+      setDragActive(false)
 
+      // ②′ T05 视图锚点判定（**在 readDroppedItems 之前**，越早越省）：
+      //    拖拽期间切过视图（首页↔标签 / 标签↔标签）→ 这次 drop 直接丢弃 + 轻提示。
+      //    锚点为 null（首帧没认出视图）→ 不猜、不丢弃（§4.3 纯函数语义）。
+      if (shouldDiscardDropForViewChange(anchor, viewAnchorOf(pinnedTabsRef.current))) {
+        useVault.getState().setNotice('拖拽期间切换了标签，已取消本次放入')
+        return
+      }
+
+      // ③ 取路径（拿不到路径的条目由 readDroppedItems 丢掉：猜路径比不处理更糟）
       const files = Array.from(e.dataTransfer?.files ?? [])
-      const rawPaths = files.map((f) => window.modvault.getPathForFile(f)).filter(Boolean)
-      if (rawPaths.length === 0) return
+      if (files.length === 0) return
+      const all = readDroppedItems(
+        { files, items: e.dataTransfer?.items ?? [] },
+        (f) => window.modvault.getPathForFile(f)
+      )
+      if (all.length === 0) return
 
-      // ── A 层：库内路径回灌守卫（2026-10-21 数据事故） ──────────────
-      // 卡片拖出后在窗口内松手 → drop 拿到的是**库内文件**，若交给 importPaths 会
-      // staging → uniqueName 生成「名字-2…-6」副本，且 disposeArchive 可能把原文件送走。
-      // 库目录从 store 现取（**不进 effect 依赖**：设置变更不应重挂 window 监听）。
+      // ④ A 层：库内路径回灌守卫（2026-10-21 数据事故）**先于**分派
+      //    卡片拖出后在窗口内松手 → drop 拿到的是库内文件，交给 importPaths 会
+      //    staging → uniqueName 生成副本，且 disposeArchive 可能把原文件送走。
       const libraryDir = useVault.getState().settings?.libraryDir
-      const outside = pathsOutsideLibrary(libraryDir, rawPaths)
-      if (outside.length > 0) void importPaths(outside)
+      const outside = all.filter((i) => pathsOutsideLibrary(libraryDir, [i.path]).length > 0)
+      if (outside.length === 0) return
+
+      // ⑤ 落点：**已认领 → fail-closed，什么都不做**
+      //    即使将来有人删掉某个局部 stopPropagation，这一层也会让错误降级成"没反应"，
+      //    而不是"拖图设封面变成了导入素材库"。
+      const desc = describeDropTarget(e.target)
+      if (desc.claimed) return
+
+      // ⑥ 决策 → 执行（三个入口共用 store 的 `runDropPlan`，不允许各自 switch）
+      const zone: DropZone = desc.target ?? { kind: 'chrome' }
+      const decision = decideDrop({
+        target: zone,
+        payload: outside,
+        modifiers: { shift: e.shiftKey }
+      })
+      runDropPlan(planDropRun(decision, outside))
     }
     window.addEventListener('dragenter', onEnter)
     window.addEventListener('dragover', onOver)
@@ -690,7 +836,7 @@ export default function App() {
       window.removeEventListener('dragleave', onLeave)
       window.removeEventListener('drop', onDrop)
     }
-  }, [importPaths])
+  }, [runDropPlan])
 
   // ── 快捷键 ──
   useEffect(() => {
@@ -1294,29 +1440,211 @@ export default function App() {
     void window.modvault
       .homePinnedOpen(id)
       .then((error) => {
-        if (error) useVault.getState().setNotice(error)
+        if (error) useVault.getState().setNotice(error, 'error')
       })
-      .catch(() => useVault.getState().setNotice('打开文件夹失败，请重试'))
+      .catch(() => useVault.getState().setNotice('打开文件夹失败，请重试', 'error'))
   }, [])
 
   /**
-   * 双击 / Enter 钉选卡 → **应用内文件浏览**（v1.2 反馈批 B，用户原话「双击用户
-   * 自己的文件夹以后，进入的仍然是我们的软件界面」）。
+   * 双击 / Enter 钉选卡 → **应用内文件浏览**（TODO-15 T02 · docs/67 v1.1）。
    *
-   * 不再弹资源管理器：把 `{id, name}` 记进局部 state，中栏内容由 HomeCover 换成
-   * `PinnedFolderBrowser`（见下方 isHome 分支）。名字在这里随 id 一起取出
-   * （面包屑根节点用），主进程的路径解析仍只认 id —— 绝对路径不进渲染层状态。
-   * 关闭 = `setPinnedBrowser(null)`（回首页），钉选与底纹都在 settings 里原样保留。
+   * `pinnedTabs` **永不为 null**（初值 `EMPTY_TABS`）：`activeId === null` 才是首页视图，
+   * 且回首页只切视图、**tabs 引用级不变**（用户 2026-12-03 拍板「回首页保留标签」）。
+   * 五个动作全部委托 `logic/pinnedTabs.ts` 的纯函数，组件里**不重算**焦点转移/上限/标题。
+   *
+   * `exitRequest` / `playEnter` 是纯 UI 转场位：前者让浏览器播 150ms 退场再回调
+   * `onExitReady('home')`，后者只在"新建标签并首次进入"时播 180ms 入场（T02 接缝）。
    */
-  const [pinnedBrowser, setPinnedBrowser] = useState<{ id: string; name: string } | null>(null)
-  const browseHomePinnedFolder = useCallback((id: string): void => {
-    const pin = (useVault.getState().settings?.homePinnedFolders ?? []).find((p) => p.id === id)
-    if (!pin) {
-      useVault.getState().setNotice('未找到对应的快速访问文件夹，请重新添加')
+  const [pinnedTabs, setPinnedTabs] = useState<PinnedTabsState>(EMPTY_TABS)
+  // T05：拖拽监听闭包（声明在上方 v1.1 标签段之前）读"最新标签态"的唯一通道。
+  // 渲染期赋值即可 —— 拖拽事件永远发生在提交之后，ref 不会滞后到错过锚点。
+  pinnedTabsRef.current = pinnedTabs
+  const [exitRequest, setExitRequest] = useState(false)
+  const [playEnter, setPlayEnter] = useState(true)
+  const activeTab = activeTabOf(pinnedTabs)
+  const newTabBlocked = pinnedTabs.tabs.length >= MAX_PINNED_TABS
+
+  /** 唯一的新建入口：结果/notice 全由纯函数给，App 只负责 setState + 入场动画位 */
+  const openPinnedTab = useCallback(
+    (input: { pinId: string; segments: readonly string[] }): void => {
+      const result = openTab(pinnedTabs, {
+        ...input,
+        pins: useVault.getState().settings?.homePinnedFolders ?? []
+      })
+      if (!result.ok) {
+        useVault.getState().setNotice(
+          result.reason === 'max'
+            ? '最多 10 个标签，请先关掉一些'
+            : '未找到对应的快速访问文件夹，请重新添加'
+        )
+        return
+      }
+      setPinnedTabs(result.state)
+      setPlayEnter(true)
+      setExitRequest(false)
+    },
+    [pinnedTabs]
+  )
+
+  /** 首页卡双击/Enter：只传 id + 根层 segments，路径解析仍只认 id */
+  const browseHomePinnedFolder = useCallback(
+    (id: string): void => openPinnedTab({ pinId: id, segments: [] }),
+    [openPinnedTab]
+  )
+
+  const closePinnedTab = useCallback((id: string): void => {
+    setPinnedTabs((s) => closeTab(s, id))
+    setPlayEnter(false)
+    setExitRequest(false)
+  }, [])
+
+  const activatePinnedTab = useCallback((id: string): void => {
+    setPinnedTabs((s) => activateTab(s, id))
+    setPlayEnter(false) // 切到已有标签 = "回到已有面板"，不播入场
+    setExitRequest(false)
+  }, [])
+
+  const cyclePinnedTab = useCallback((delta: 1 | -1): void => {
+    setPinnedTabs((s) => cycleTab(s, delta))
+    setPlayEnter(false)
+    setExitRequest(false)
+  }, [])
+
+  // T04 已把 cyclePinnedTab 接到全局 Ctrl+Tab / Ctrl+Shift+Tab（见下方快捷键 effect），
+  // T02 那个 `void cyclePinnedTab` 占位随之删除。
+
+  /**
+   * 首页 pin 卡右键「在新标签页打开」（T04 · docs/67 §3.1）：应用内新建标签并激活，
+   * 不动现有标签。目标 = 根层（`segments: []`）。上限 / no-pin 的 notice 在唯一
+   * 新建入口 `openPinnedTab` 里（四条新建路径共用一份口径）。
+   */
+  const openHomePinnedInNewTab = useCallback(
+    (id: string): void => openPinnedTab({ pinId: id, segments: [] }),
+    [openPinnedTab]
+  )
+
+  // ── 标签页快捷键（TODO-15 T04 · docs/67 §6.4 三闸门）────────────────────
+  //
+  // 键位归属铁律：Ctrl+W / Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+T **只在这里**处理，
+  // 浏览器内绝不重复消费（一次按键两处吃 = 不确定行为）。三个闸门顺序固定：
+  // ① isTypingTarget（输入框内一律让路，含 contentEditable / SELECT）；
+  // ② Esc 层栈 / 确认类弹窗在场（菜单、确认层、设置弹窗…）→ 让路：这些层里四个键
+  //    都不动作，否则"开着删除确认层按 Ctrl+W"会关掉标签层；
+  // ③ 视图态判定（首页 activeId===null）→ Ctrl+W 明确无动作（没有标签可关，更不许
+  //    落到 Electron 默认菜单的 Close Window —— T01 已拆菜单，双保险）；
+  //    Ctrl+Tab 激活第 1 个标签（0 标签纯函数原样返回）；Ctrl+T 走 newTabPinIdOf
+  //    （0 标签 → notice 提示，不静默）。
+  useEffect(() => {
+    const onTabKey = (e: KeyboardEvent): void => {
+      // 闸门 ①：输入态让路（行内重命名 / 新建文件夹 / 搜索框里的 Ctrl+T 是文本行为）
+      if (isTypingTarget(e.target)) return
+      const ctrl = e.ctrlKey || e.metaKey
+      if (!ctrl) return
+      const isCycle = e.key === 'Tab'
+      const isClose = (e.key === 'w' || e.key === 'W') && !e.shiftKey && !e.altKey
+      const isNew = (e.key === 't' || e.key === 'T') && !e.shiftKey && !e.altKey
+      if (!isCycle && !isClose && !isNew) return
+      // 闸门 ②′：**拖拽进行中 → 四键全部让路**（docs/67 §4.4 —— 键盘是拖拽期间
+      // 唯一真能漏的切标签通道；OS 的 Esc 取消拖拽到不了渲染层，不处理）。
+      // 读 ref 而非 state：keydown 闭包不能吃渲染闭包里的旧值
+      if (dragActiveRef.current) return
+      // 闸门 ②：任何 Esc 层（自绘弹窗 / 菜单 / 浮层）或确认类弹窗在场 → 让路：
+      // 开着删除确认层按 Ctrl+W 绝不能顺手关掉标签层
+      const st = useVault.getState()
+      if (hasEscLayer() || st.pendingDelete || st.renameIds || st.categoryPickerIds) return
+      e.preventDefault()
+      if (isClose) {
+        // 首页视图（activeId === null）→ **什么都不做**（§6.4 闸门③）；
+        // 非法 id（已被关掉）closeTab 幂等原样返回
+        if (pinnedTabs.activeId === null) return
+        closePinnedTab(pinnedTabs.activeId)
+        return
+      }
+      if (isCycle) {
+        // 首页视图 → cycleTab 激活第 1 个标签；0 标签 → 原样返回（纯函数内已判定）
+        cyclePinnedTab(e.shiftKey ? -1 : 1)
+        return
+      }
+      // Ctrl+T：浏览态取当前 pin；首页视图取末个标签的 pin（0 标签 → notice）
+      const pinId =
+        pinnedTabs.activeId === null
+          ? newTabPinIdOf(pinnedTabs)
+          : (activeTabOf(pinnedTabs)?.pinId ?? null)
+      if (pinId === null) {
+        useVault.getState().setNotice('先从首页打开一个快速访问文件夹')
+        return
+      }
+      openPinnedTab({ pinId, segments: [] })
+    }
+    window.addEventListener('keydown', onTabKey)
+    return () => window.removeEventListener('keydown', onTabKey)
+    // pinnedTabs 进依赖：监听闭包里读的 activeId / pinId 必须是最新标签态
+    // （监听重挂是低频动作——只在开/关/切标签时发生，不影响输入性能）
+  }, [pinnedTabs, closePinnedTab, cyclePinnedTab, openPinnedTab])
+
+  /** 标签栏「回首页」：有激活标签 → 让浏览器播退场；本来就在首页视图 → 幂等 */
+  const requestHomeView = useCallback((): void => {
+    if (pinnedTabs.activeId === null) {
+      setPinnedTabs((s) => enterHomeView(s))
       return
     }
-    setPinnedBrowser({ id: pin.id, name: pin.name })
+    setExitRequest(true)
+  }, [pinnedTabs.activeId])
+
+  /** 浏览器退场结束后的唯一落点（T03 转场身份契约）：
+   *  回调携带**发起退场的 tabId** —— 150ms 退场期间用户可能已把 activeId 切到别处，
+   *  按"当时的 activeId"关就会关错标签。'close' 关发起标签；'home' 只切视图。
+   *  幂等兜底：tabId 已被关掉（不可能，同一标签只有一个实例在退场）或不在场时
+   *  closeTab / enterHomeView 原样返回。 */
+  const handleExitReady = useCallback((exitingTabId: string, intent: 'close' | 'home'): void => {
+    setPinnedTabs((s) => {
+      if (intent === 'home') return enterHomeView(s)
+      return closeTab(s, exitingTabId)
+    })
+    setExitRequest(false)
+    setPlayEnter(false)
   }, [])
+
+  /**
+   * T03 快照回写（docs/67 §3.5 / §8.1 坑 #5）：**必须函数式 setState**。
+   * `onSnapshotChange` 是从正在卸载的旧实例的 effect cleanup 里调进来的，直接
+   * `setPinnedTabs(patchTab(pinnedTabs, …))` 会把闭包里"上一帧"的 tabs/activeId
+   * 覆盖回去（症状：点标签偶发没反应 / 跳回上一个，慢机器上才复现）。
+   * `patchTab` 对未知 id 幂等返回 —— 关标签后迟到的卸载提交不会复活标签。
+   */
+  const patchTabSnapshot = useCallback(
+    (tabId: string, patch: Partial<PinnedBrowserSnapshot>): void => {
+      setPinnedTabs((s) => patchTab(s, tabId, patch))
+    },
+    []
+  )
+
+  /**
+   * 给当前激活浏览器的 `onSnapshotChange`：**稳定引用**（§1.2 S3 契约 —— 内联箭头
+   * 每帧换引用，会把浏览器的 history 上行 effect 变成每渲染跑一次 → 无限循环，
+   * 因为 patchTab 总是返回新 state）。绑定的是**本浏览器的 tabId**：卸载提交发生在
+   * activeId 可能已经切走之后，按"当时的 activeId"写会写进错误的标签。
+   */
+  const activeTabId = activeTab?.id ?? null
+  const patchActiveTabSnapshot = useCallback(
+    (patch: Partial<PinnedBrowserSnapshot>): void => {
+      if (activeTabId !== null) patchTabSnapshot(activeTabId, patch)
+    },
+    [activeTabId, patchTabSnapshot]
+  )
+
+  /** `+`：浏览态取当前标签的 pin；首页视图取 `newTabPinIdOf`（纯派生，不加 lastPinId 状态） */
+  const newTabFromBar = useCallback((): void => {
+    const pinId =
+      pinnedTabs.activeId === null
+        ? newTabPinIdOf(pinnedTabs)
+        : (activeTabOf(pinnedTabs)?.pinId ?? null)
+    if (pinId === null) {
+      useVault.getState().setNotice('先从首页打开一个快速访问文件夹')
+      return
+    }
+    openPinnedTab({ pinId, segments: [] })
+  }, [pinnedTabs, openPinnedTab])
 
   /** 右键文件夹排空白「添加快速访问…」：通用选目录 → 追加钉选（查重 / 封顶在 store）。 */
   const addHomePinnedFromPicker = useCallback(async (): Promise<void> => {
@@ -1625,6 +1953,10 @@ export default function App() {
 
   // 布局（规范 §3.1）：顶栏全窗宽（含窗口控制），其下 左栏 / 中栏 / 右栏 三列
   return (
+    // 2026-12-03：底部浮层的**统一堆叠容器**（`components/BottomStack`）。把整棵树包住，
+    // `NoticeToast`（order 1）与钉选浏览器的撤销条 / 多选浮条（order 2 / 3）才共享同一个
+    // host —— 它们原来各自 `fixed bottom-*`，16–92px 与 64px 必然重叠（用户实测截图）。
+    <BottomStackProvider>
     <div className="flex h-full flex-col overflow-hidden">
       {/* 2026-11-22 壁纸全屏化：自定义背景图层从 `HomeCover` 上移到 App 根部。
           `fixed inset-0` 铺满**整个窗口**（含顶栏区域），负 z-index（-z-10）压在
@@ -1694,15 +2026,43 @@ export default function App() {
               {/* 首页封面页（v0.9.4）：**排在 `empty` 之前** —— 空库也要渲染封面页
                  （文件夹显示 0 + 「还没有素材」），不能被"拖压缩包进来"的 CTA 顶掉：
                  首页是导航第一项，任何时候点它都该回到同一块封面。 */}
-              {/* v1.2 反馈批 B：双击钉选卡 → 应用内文件浏览（用户原话「进入的仍然是
-                  我们的软件界面」）。浏览器打开时**替换**中栏内容（HomeCover 不挂载），
-                  关闭即回首页 —— 钉选与底纹都在 settings 里，首页状态原样不破坏。
-                  HomeGuide 依赖封面 DOM 锚点，浏览态下一并挂起。 */}
-              {pinnedBrowser ? (
+              {/* T02（docs/67 v1.1 §1.5）：标签栏与内容区是**两个正交的渲染条件**。
+                  ① tabs.length > 0 → 标签栏常驻，首页视图下也看得见、点得回去；
+                  ② activeId !== null → 挂浏览器（key=tabId 重挂载）；否则首页封面页。
+                  浏览器在首页视图下**完全不挂载**（不是隐藏），HomeGuide 锚点随之回来。 */}
+              {pinnedTabs.tabs.length > 0 ? (
+                <PinnedTabs
+                  state={pinnedTabs}
+                  pins={stableHomePinnedFolders}
+                  onActivate={activatePinnedTab}
+                  onClose={closePinnedTab}
+                  onHome={requestHomeView}
+                  onNew={newTabFromBar}
+                  newTabBlocked={newTabBlocked}
+                  dragActive={dragActive}
+                />
+              ) : null}
+              {activeTab !== null ? (
                 <PinnedFolderBrowser
-                  pinId={pinnedBrowser.id}
-                  pinName={pinnedBrowser.name}
-                  onClose={() => setPinnedBrowser(null)}
+                  key={activeTab.id}
+                  tabId={activeTab.id}
+                  pinId={activeTab.pinId}
+                  pinName={livePinNameOf(activeTab, stableHomePinnedFolders)}
+                  /* T03 快照保真：标签对象本身就是持久快照（结构兼容
+                     PinnedBrowserSnapshot），挂载时投影一次；切走/关掉/回首页时
+                     浏览器经 patchTabSnapshot 幂等写回 —— 三态还原全靠这一对。 */
+                  initialSnapshot={activeTab}
+                  onSnapshotChange={patchActiveTabSnapshot}
+                  animateEnter={playEnter}
+                  exitRequest={exitRequest}
+                  isOnlyTab={isOnlyTabOf(pinnedTabs)}
+                  onExitReady={handleExitReady}
+                  /* T04 三处「在新标签页打开」之一（浏览器内）：子文件夹 / 面包屑。
+                     直接复用唯一新建入口 openPinnedTab（上限 notice / no-pin 一份口径） */
+                  onOpenInNewTab={(segments) =>
+                    openPinnedTab({ pinId: activeTab.pinId, segments })
+                  }
+                  newTabBlocked={newTabBlocked}
                 />
               ) : (
                 <HomeCover
@@ -1721,6 +2081,8 @@ export default function App() {
                   folderWallpapers={stableHomeFolderWallpapers}
                   onOpenPinned={browseHomePinnedFolder}
                   onRevealPinned={openHomePinnedFolder}
+                  onOpenPinnedInNewTab={openHomePinnedInNewTab}
+                  newTabBlocked={newTabBlocked}
                   onRemovePinned={removeHomePinned}
                   onMovePinned={moveHomePinned}
                   onAddPinned={() => void addHomePinnedFromPicker()}
@@ -1744,7 +2106,7 @@ export default function App() {
               {/* V1.0 分步引导：与 HomeCover 同级的一次性浮层。锚点在各组件根节点上，
                   引导不包任何 div、不改封面布局；关闭后首页交互原样保留。
                   浏览态（pinnedBrowser）下锚点不在 DOM，挂起引导。 */}
-              {!pinnedBrowser && shouldShowHomeGuideNow ? (
+              {activeTab === null && shouldShowHomeGuideNow ? (
                 <HomeGuide
                   version={appVersion}
                   saveSettings={saveSettings}
@@ -2532,7 +2894,10 @@ export default function App() {
         </Suspense>
       )}
 
-      <DropOverlay active={dragging} />
+      <DropOverlay text={dropZone === null ? null : overlayTextOfZone(dropZone)} />
+      {/* 落点结果条（放入 / 移入 / 失败 / 要解压吗）：null 时组件自己返回 null */}
+      <PinnedDropBar />
+
       <ImportQueue />
       {/* 2026-11：启动时检测到新版本 → 弹窗展示 GitHub Release 的发布说明。
           内容只来自 `UpdateInfo.notes`（受限 Markdown 解析成 token，见 logic/releaseNotes.ts），
@@ -2559,6 +2924,8 @@ export default function App() {
       <PackageDialog />
       {/* T07：分类级联选择器（详情面板 / 右键菜单 / 多选批量共用） */}
       <CategoryPicker />
+      {/* 「重新归类为…」（2026-12-02）：与「指派分类」并列的另一个入口，弹窗自管 Esc 层 */}
+      <ReclassifyDialog />
       {/* 0.6.0：批量重命名（模板 + 预览 + 失败回滚；只改文件夹名） */}
       <RenameDialog />
       {/* 0.6.5：HDR 预览（全景 + 小球 + 360° 滑块 + 拍照设为封面）。
@@ -2599,5 +2966,6 @@ export default function App() {
           身上，见 `HomeOutro.tsx` 文件头）。卸载时机由它自己的 `onDone` 决定。 */}
       {homeOutro ? <HomeOutro onDone={() => setHomeOutro(null)} /> : null}
     </div>
+    </BottomStackProvider>
   )
 }

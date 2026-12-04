@@ -8,6 +8,7 @@ import {
   statusClass
 } from '../logic/importText'
 import { IconAlert, IconCheck, IconClose, IconDownload } from '../icons'
+import { BottomStackItem } from './BottomStack'
 
 /**
  * 导入进度队列（0.7.9 起**居中**浮层；2026-10-26 用户：「把右侧那个小弹窗移到中间来」）。
@@ -112,11 +113,16 @@ export function ImportQueue() {
   }
 
   return (
-    <div className="pointer-events-none fixed bottom-16 left-1/2 z-30 flex w-[min(420px,calc(100vw_-_48px))] -translate-x-1/2 flex-col-reverse gap-2">
+    // 2026-12-03：并入底部堆叠列（`order=5`，最上层 —— 队列是"正在/排队进行"，更新最慢，
+    // 被偶发提示压住不影响判断）。原来这里是 `fixed bottom-16 left-1/2 z-30 -translate-x-1/2`：
+    // 气泡抬到 48px 之后，`bottom-16`(64px) 与堆叠列的高度关系全变了，再留着写死锚点
+    // 就又会重叠 —— 所以这次一并收进列里。
+    <BottomStackItem order={5}>
+      <div className="pointer-events-none flex w-[min(420px,calc(100vw_-_48px))] flex-col-reverse gap-2">
       {/* 悬停判定放在**内层**（有指针事件的容器）上：
           外层是 pointer-events-none（不挡网格点击），内层只在有卡片时才存在；
           鼠标在卡片之间移动不会触发 enter/leave，倒计时不会来回重置。
-          卡片栈方向在这里定义（`flex-col-reverse`）：底边锚定 `bottom-3` → 第 0 条固定在底部，
+          卡片栈方向在这里定义（`flex-col-reverse`）：本列贴底 → 第 0 条固定在底部，
           新条目向上长，已在场的卡片不会跟着跳。 */}
       <div
         className="pointer-events-auto flex flex-col-reverse gap-2"
@@ -213,6 +219,7 @@ export function ImportQueue() {
           </div>
         )}
       </div>
-    </div>
+      </div>
+    </BottomStackItem>
   )
 }

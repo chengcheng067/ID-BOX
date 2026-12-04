@@ -289,6 +289,12 @@ export type PinnedMenuItem =
       danger?: boolean
       disabled?: boolean
       checked?: boolean
+      /**
+       * 禁用原因（渲染成 `title`）。2026-12-02 起支持：置灰必须说清为什么
+       * （「粘贴」在剪贴板为空 / 读不到时置灰，不解释用户会以为坏了）。
+       * 与 `logic/contextMenu.ts#ContextMenuItem` 的同名字段同一用途。
+       */
+      title?: string
       onClick: () => void
     }
   | { label: string; icon?: string | readonly string[]; children: PinnedMenuItem[] }
@@ -320,9 +326,19 @@ export interface PinnedEntryMenuActions {
    * 复用 `home:pinnedOpen`（id 白名单 + showItemInFolder）；单选才可用。
    */
   onReveal: () => void
+  /**
+   * 「在新标签页打开」（TODO-15 T04 · docs/67 §3.1）：仅**单选目录**出现 ——
+   * 文件没有"打开一个目录"的语义，多选不出现也不置灰（选 3 个文件夹开 3 个
+   * 标签是另一个功能，本批不做）。目标 segments 由调用方拼（`[...segments, name]`）。
+   */
+  onOpenInNewTab: () => void
   /** 行内重命名（仅单选出现） */
   onRename: () => void
   onCopyPath: () => void
+  /** 2026-12-02：把选中项写进**系统**剪贴板（effect=copy），资源管理器里可直接粘出来 */
+  onCopyFiles: () => void
+  /** 同上，但 effect=cut（只写标记、**不删源**；源在粘贴那一刻才被接收方处理） */
+  onCutFiles: () => void
   onCompress: () => void
   /** 解压（仅单选压缩包出现） */
   onExtract: () => void
@@ -340,13 +356,24 @@ export interface PinnedEntryMenuActions {
 export function pinnedEntryMenuItems(
   targets: readonly FsEntry[],
   writeReady: boolean,
-  actions: PinnedEntryMenuActions
+  actions: PinnedEntryMenuActions,
+  newTab: { blocked: boolean } = { blocked: false }
 ): PinnedMenuItem[] {
   const count = targets.length
   const single = count === 1 ? targets[0] : null
   const items: PinnedMenuItem[] = [
     { label: '打开', icon: MENU_ICON_EXTERNAL, disabled: count !== 1, onClick: actions.onOpen }
   ]
+  if (single !== null && single.isDir) {
+    items.push({
+      label: '在新标签页打开',
+      icon: MENU_ICON_PLUS,
+      disabled: newTab.blocked,
+      // 置灰必须说清为什么（10 上限）：不解释 = 用户以为软件坏了
+      title: newTab.blocked ? '最多 10 个标签，请先关掉一些' : undefined,
+      onClick: actions.onOpenInNewTab
+    })
+  }
   if (single !== null && !single.isDir) {
     items.push({
       label: '打开方式',
@@ -361,6 +388,14 @@ export function pinnedEntryMenuItems(
     disabled: count !== 1,
     onClick: actions.onReveal
   })
+  items.push('separator')
+  /*
+   * 复制 / 剪切（2026-12-02，docs/25 TODO-16）：紧跟「打开」那一组之后**自成一组**。
+   * 它们和「打开」同属"对条目做事"，不能与下面的"改条目本身"（重命名 / 压缩 / 删除）混排。
+   * 写通道未就绪也**不**置灰：写系统剪贴板不碰磁盘（剪切只写一个 effect 标记）。
+   */
+  items.push({ label: '复制', icon: MENU_ICON_COPY, onClick: actions.onCopyFiles })
+  items.push({ label: '剪切', icon: MENU_ICON_CUT, onClick: actions.onCutFiles })
   items.push('separator')
   if (single !== null) {
     items.push({
@@ -405,6 +440,16 @@ export function pinnedEntryMenuItems(
 export interface PinnedBlankMenuActions {
   onNewFolder: () => void
   onRefresh: () => void
+  /**
+   * 粘贴（2026-12-02）：目标 = **当前目录**。
+   *
+   * ⚠️ 只能放**空白处**菜单，不能放条目菜单 —— 那样语义会变成"粘贴到这个条目
+   * **里面**"，是另一个功能；而且用户选中一堆文件、想粘到当前目录时反而没入口
+   * （资源管理器的位置分工也是这样）。
+   */
+  onPaste: () => void
+  /** 「粘贴」不可用的原因（`null` = 可用）。剪贴板为空 / 读不到时由调用方给 */
+  pasteBlockedReason: string | null
   onSortKey: (key: PinnedSortKey) => void
   onSortDir: (dir: PinnedSortDir) => void
 }
@@ -446,6 +491,14 @@ export function pinnedBlankMenuItems(
       onClick: actions.onNewFolder
     },
     { label: '刷新', icon: MENU_ICON_REFRESH, onClick: actions.onRefresh },
+    {
+      label: '粘贴',
+      icon: MENU_ICON_PASTE,
+      // 剪贴板为空 / 读不到 → 置灰 + **必须**给出原因（只置灰不说，用户以为坏了）
+      disabled: actions.pasteBlockedReason !== null,
+      ...(actions.pasteBlockedReason !== null ? { title: actions.pasteBlockedReason } : {}),
+      onClick: actions.onPaste
+    },
     'separator',
     { label: '排序', icon: MENU_ICON_SORT, children: sortChildren }
   ])
@@ -467,6 +520,17 @@ const MENU_ICON_PENCIL = [
 ] as const
 const MENU_ICON_COPY =
   'M9 9h9.5v9.5a1.5 1.5 0 0 1-1.5 1.5H9a1.5 1.5 0 0 1-1.5-1.5V10.5A1.5 1.5 0 0 1 9 9zM6.5 15H5a1.5 1.5 0 0 1-1.5-1.5V4.5A1.5 1.5 0 0 1 5 3h9a1.5 1.5 0 0 1 1.5 1.5V6' as const
+/** 剪刀 = 剪切（与「复制」的两个方框一眼可分） */
+const MENU_ICON_CUT = [
+  'M7.2 4.6l9.6 11.2M16.8 4.6L7.2 15.8',
+  'M6 18.4a2.4 2.4 0 1 0 0-4.8 2.4 2.4 0 0 0 0 4.8z',
+  'M18 18.4a2.4 2.4 0 1 0 0-4.8 2.4 2.4 0 0 0 0 4.8z'
+] as const
+/** 剪贴板 + 一张纸 = 粘贴 */
+const MENU_ICON_PASTE = [
+  'M9 4.6h6v2.2H9z',
+  'M15 5.6h2.2A1.3 1.3 0 0 1 18.5 6.9v12A1.3 1.3 0 0 1 17.2 20H6.8A1.3 1.3 0 0 1 5.5 18.9v-12A1.3 1.3 0 0 1 6.8 5.6H9'
+] as const
 const MENU_ICON_STACK = [
   'M12 3.6l8 4.2-8 4.2-8-4.2z',
   'M4 12.4l8 4.2 8-4.2',
@@ -562,6 +626,9 @@ export function writeReasonText(reason: FsWriteFailureReason): string {
       return '一次最多处理 500 项'
     case 'system-fallback-failed':
       return '系统压缩引擎不可用'
+    // 2026-12-02 拖放路由：钉选落点的复制分支会带上这一档（`fs:copyIntoPin`）
+    case 'no-space':
+      return '磁盘空间不足'
   }
 }
 

@@ -10,6 +10,7 @@ import {
   emptyMenuItems,
   fileMenuItems,
   hasClearableFilters,
+  homePinnedMenuItems,
   isCoverSourceExt,
   isMenuItem,
   menuPlacement,
@@ -92,6 +93,7 @@ function assetActions(): AssetMenuActions & { hits: string[]; favoriteNext: bool
     onChangeCover: () => hits.push('changeCover'),
     onCustomRender: () => hits.push('customRender'),
     onAssignCategory: () => hits.push('assignCategory'),
+    onReclassify: () => hits.push('reclassify'),
     onToggleFavorite: (next) => {
       hits.push('favorite')
       favoriteNext.push(next)
@@ -284,6 +286,7 @@ describe('assetMenuItems —— 整体顺序 / 末尾危险项', () => {
       '更换封面…',
       '自定义渲染…',
       '指派分类…',
+      '重新归类为…',
       '收藏',
       '复制资产名',
       '复制文件夹路径',
@@ -303,6 +306,7 @@ describe('assetMenuItems —— 整体顺序 / 末尾危险项', () => {
       '重命名…',
       '更换封面…',
       '指派分类…',
+      '重新归类为…',
       '收藏',
       '复制资产名',
       '复制文件夹路径',
@@ -369,6 +373,8 @@ const fileActions = (): FileMenuActions & { hits: string[] } => {
     onOpen: () => hits.push('open'),
     onReveal: () => hits.push('reveal'),
     onSetCover: () => hits.push('setCover'),
+    // 2026-12-03：文件视图也有「重新归类为…」（改的是所属资产的大类）
+    onReclassify: () => hits.push('reclassify'),
     onCopyName: () => hits.push('copyName'),
     onCopyPath: () => hits.push('copyPath')
   }
@@ -395,23 +401,25 @@ describe('fileMenuItems —— 图片才有「设为封面」', () => {
 })
 
 describe('fileMenuItems —— 文案与顺序', () => {
-  it('图片行：打开 / 显示 / 设为封面 / 复制文件名 / 复制完整路径', () => {
+  it('图片行：打开 / 显示 / 设为封面 / 重新归类 / 复制文件名 / 复制完整路径', () => {
     const items = fileMenuItems({ ext: 'jpg' }, fileActions())
     expect(labelsOf(items)).toEqual([
       '用默认程序打开',
       '在资源管理器中显示',
       '设为封面',
+      '重新归类为…',
       '复制文件名',
       '复制完整路径'
     ])
     expectCleanSeparators(items)
   })
 
-  it('非图片行：没有设为封面，且不留下双分隔线', () => {
+  it('非图片行：没有设为封面（但**有**重新归类），且不留下双分隔线', () => {
     const items = fileMenuItems({ ext: 'skp' }, fileActions())
     expect(labelsOf(items)).toEqual([
       '用默认程序打开',
       '在资源管理器中显示',
+      '重新归类为…',
       '复制文件名',
       '复制完整路径'
     ])
@@ -422,7 +430,26 @@ describe('fileMenuItems —— 文案与顺序', () => {
     const actions = fileActions()
     const items = fileMenuItems({ ext: 'png' }, actions)
     for (const label of labelsOf(items)) itemOf(items, label).onClick()
-    expect(actions.hits).toEqual(['open', 'reveal', 'setCover', 'copyName', 'copyPath'])
+    expect(actions.hits).toEqual(['open', 'reveal', 'setCover', 'reclassify', 'copyName', 'copyPath'])
+  })
+
+  it('重新归类：回收站里的资产置灰 + 同一句「请先还原」（判据与网格共用）', () => {
+    const ok = itemOf(fileMenuItems({ ext: 'jpg' }, fileActions()), '重新归类为…')
+    expect(ok.disabled).toBe(false)
+    // 可用态也要解释"动的是整个资产"（docs/65：行级入口易被读成只改这一个文件）
+    expect(ok.title).toContain('整个资产')
+    const blocked = itemOf(
+      fileMenuItems(
+        { ext: 'jpg' },
+        {
+          ...fileActions(),
+          reclassifyBlocked: '回收站里的素材不能改大类，请先还原'
+        }
+      ),
+      '重新归类为…'
+    )
+    expect(blocked.disabled).toBe(true)
+    expect(blocked.title).toBe('回收站里的素材不能改大类，请先还原')
   })
 
   it('与真实 FileRow 结构化匹配（buildFileRows 的产物直接可用）', () => {
@@ -667,5 +694,65 @@ describe('源码守卫 —— 接线不能改回去', () => {
     expect(src).toContain("behavior: 'smooth'")
     // 网格/列表一处 + 文件视图一处
     expect((src.match(/<BackToTop/g) ?? []).length).toBeGreaterThanOrEqual(2)
+  })
+})
+
+/* ── 6. T04 · 钉选卡菜单「在新标签页打开」（docs/67 §3.1 / §6.6）────────── */
+
+describe('homePinnedMenuItems —— 「在新标签页打开」在第 1 位', () => {
+  const actions = {
+    onOpen: () => undefined,
+    onOpenInNewTab: () => undefined,
+    onMoveLeft: () => undefined,
+    onMoveRight: () => undefined,
+    onSetWallpaper: () => undefined,
+    onClearWallpaper: () => undefined,
+    onRemove: () => undefined,
+    canLeft: true,
+    canRight: true,
+    hasWallpaper: false
+  }
+
+  it('新标签项在「在资源管理器中打开」正上方；未到上限可点、无 title', () => {
+    const items = homePinnedMenuItems({ ...actions, newTabBlocked: false })
+    const labels = items.map((i) => (i === 'separator' ? '─' : i.label))
+    expect(labels[0]).toBe('在新标签页打开')
+    expect(labels[1]).toBe('在资源管理器中打开')
+    const first = items[0]
+    if (first === 'separator') throw new Error('首项不可能是分隔线')
+    expect(first.disabled).toBeFalsy()
+    expect(first.title).toBeUndefined()
+  })
+
+  it('到 10 上限：置灰 + title 说清为什么（不解释 = 用户以为软件坏了）', () => {
+    const items = homePinnedMenuItems({ ...actions, newTabBlocked: true })
+    const first = items[0]
+    if (first === 'separator') throw new Error('首项不可能是分隔线')
+    expect(first.disabled).toBe(true)
+    expect(first.title).toBe('最多 10 个标签，请先关掉一些')
+    // 置灰不影响其它项
+    const reveal = items.find((i) => i !== 'separator' && i.label === '在资源管理器中打开')
+    if (reveal === undefined || reveal === 'separator') throw new Error('不可能缺项')
+    expect(reveal.disabled).toBeFalsy()
+  })
+
+  it('点击回调接 onOpenInNewTab（不是 onOpen —— 两条路互不借用）', () => {
+    let opened = false
+    let revealed = false
+    const items = homePinnedMenuItems({
+      ...actions,
+      newTabBlocked: false,
+      onOpenInNewTab: () => {
+        opened = true
+      },
+      onOpen: () => {
+        revealed = true
+      }
+    })
+    const first = items[0]
+    if (first === 'separator') throw new Error('首项不可能是分隔线')
+    first.onClick()
+    expect(opened).toBe(true)
+    expect(revealed).toBe(false)
   })
 })

@@ -16,6 +16,7 @@
 
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { appendFile, mkdir, readFile, readdir, stat, unlink } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
 import { app } from 'electron'
@@ -75,9 +76,18 @@ const readyDirs = new Set<string>()
 
 // ── 路径 ────────────────────────────────────────────────────────────────
 
-/** 日志目录：`<userData>/logs`（%APPDATA%/idbox/logs） */
+/**
+ * 日志目录：`<userData>/logs`（%APPDATA%/idbox/logs）。
+ *
+ * `app` 缺席时回落系统临时目录 —— 本模块的铁律是「**绝不因为日志本身让业务失败**」
+ * （文件头目标 ③），而 `app` 在 `app.whenReady()` 之前、以及 node 环境的单测里
+ * 可能还是 `undefined`。没有这道兜底时，这里会在**异步写入链**里抛
+ * `Cannot read properties of undefined (reading 'getPath')` → unhandled rejection：
+ * 测试照样全绿，只有退出码带 error（2026-12-03 剪贴板日志埋点踩到）。
+ */
 export function logDir(): string {
-  return path.join(app.getPath('userData'), 'logs')
+  const userData = app?.getPath?.('userData') ?? os.tmpdir()
+  return path.join(userData, 'logs')
 }
 
 /** 某一天对应的日志文件名（**本地时间**，用户看文件名就能对上日期） */

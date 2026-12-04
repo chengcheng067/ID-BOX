@@ -56,6 +56,10 @@ describe('isArchiveName / isAdFileName', () => {
   })
 })
 
+/**
+ * ⚠️ `PinnedViewPrefs` 自 2026-12-01 起多了 `gridSize`（图标尺寸档）。排序用例不关心它，
+ * 但类型是必填（归一化保证一定有值），因此下面每个字面量都补上默认档 `'md'`。
+ */
 describe('comparePinnedEntries / sortPinnedEntries', () => {
   const entries = [
     file('b.png', 200, 300),
@@ -66,14 +70,14 @@ describe('comparePinnedEntries / sortPinnedEntries', () => {
   ]
 
   it('目录恒排文件前面（任何排序键与方向下）', () => {
-    const prefsDesc: PinnedViewPrefs = { view: 'list', sortKey: 'name', sortDir: 'desc' }
+    const prefsDesc: PinnedViewPrefs = { view: 'list', sortKey: 'name', sortDir: 'desc', gridSize: 'md' }
     const sorted = sortPinnedEntries(entries, prefsDesc)
     expect(sorted.slice(0, 2).map((e) => e.name)).toEqual(['文件夹B', '文件夹A'])
     expect(sorted.slice(2).map((e) => e.name)).toEqual(['c.zip', 'b.png', 'a.png'])
   })
 
   it('默认名称升序（中文按拼音段）', () => {
-    const sorted = sortPinnedEntries(entries, { view: 'list', sortKey: 'name', sortDir: 'asc' })
+    const sorted = sortPinnedEntries(entries, { view: 'list', sortKey: 'name', sortDir: 'asc', gridSize: 'md' })
     expect(sorted.map((e) => e.name)).toEqual([
       '文件夹A',
       '文件夹B',
@@ -84,27 +88,27 @@ describe('comparePinnedEntries / sortPinnedEntries', () => {
   })
 
   it('大小排序：升序小在前，降序大在前', () => {
-    const asc = sortPinnedEntries(entries, { view: 'list', sortKey: 'size', sortDir: 'asc' })
-    const desc = sortPinnedEntries(entries, { view: 'list', sortKey: 'size', sortDir: 'desc' })
+    const asc = sortPinnedEntries(entries, { view: 'list', sortKey: 'size', sortDir: 'asc', gridSize: 'md' })
+    const desc = sortPinnedEntries(entries, { view: 'list', sortKey: 'size', sortDir: 'desc', gridSize: 'md' })
     expect(asc.filter((e) => !e.isDir).map((e) => e.name)).toEqual(['a.png', 'b.png', 'c.zip'])
     expect(desc.filter((e) => !e.isDir).map((e) => e.name)).toEqual(['c.zip', 'b.png', 'a.png'])
   })
 
   it('修改时间排序：升序旧在前，降序新在前', () => {
-    const asc = sortPinnedEntries(entries, { view: 'list', sortKey: 'mtime', sortDir: 'asc' })
-    const desc = sortPinnedEntries(entries, { view: 'list', sortKey: 'mtime', sortDir: 'desc' })
+    const asc = sortPinnedEntries(entries, { view: 'list', sortKey: 'mtime', sortDir: 'asc', gridSize: 'md' })
+    const desc = sortPinnedEntries(entries, { view: 'list', sortKey: 'mtime', sortDir: 'desc', gridSize: 'md' })
     expect(asc.filter((e) => !e.isDir).map((e) => e.name)).toEqual(['c.zip', 'b.png', 'a.png'])
     expect(desc.filter((e) => !e.isDir).map((e) => e.name)).toEqual(['a.png', 'b.png', 'c.zip'])
   })
 
   it('类型排序：按扩展名分组，同组按名称', () => {
-    const sorted = sortPinnedEntries(entries, { view: 'list', sortKey: 'kind', sortDir: 'asc' })
+    const sorted = sortPinnedEntries(entries, { view: 'list', sortKey: 'kind', sortDir: 'asc', gridSize: 'md' })
     expect(sorted.filter((e) => !e.isDir).map((e) => e.name)).toEqual(['a.png', 'b.png', 'c.zip'])
   })
 
   it('comparePinnedEntries 不修改原数组（sortPinnedEntries 返回新数组）', () => {
     const copy = [...entries]
-    sortPinnedEntries(entries, { view: 'list', sortKey: 'name', sortDir: 'desc' })
+    sortPinnedEntries(entries, { view: 'list', sortKey: 'name', sortDir: 'desc', gridSize: 'md' })
     expect(entries).toEqual(copy)
   })
 

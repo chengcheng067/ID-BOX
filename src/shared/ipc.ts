@@ -4,7 +4,7 @@
  * `drag:start` 必须走 `ipcRenderer.send`（同步），不能用 invoke。
  */
 import type { PluginInstallStatus } from './pluginInstall'
-import type { ProjectTemplate, ProjectTemplateNode } from './types'
+import type { Asset, AssetKind, ProjectTemplate, ProjectTemplateNode } from './types'
 
 export const IPC = {
   importPaths: 'import:paths',
@@ -96,6 +96,22 @@ export const IPC = {
   assignCategory: 'asset:assignCategory',
   /** 遗留布局迁移（2/3 段 → 4 段双哨兵），DB 驱动 */
   migrateLayout: 'library:migrateLayout',
+  // ── 2026-12-02 拖放路由 · 重新归类（docs/64 §5.3 / docs/65 §3.3）────────────
+  /**
+   * invoke：**只读**预演「把这批资产改归到某个大类」（不搬盘、不写库）。
+   *
+   * 入参 `ReclassifyPlanInput`：`assetIds` + `toKind`（已由 `targetKindOf` 解析）。
+   * 库根由主进程从 settings 取（**不信渲染层的库路径**），逐条校验在库内。
+   * 返回 `ReclassifyPlan`（纯数据，禁函数字段 —— 它过 structured clone）。
+   */
+  planReclassify: 'asset:planReclassify',
+  /**
+   * invoke：执行计划（先搬盘、后写库由渲染层做；单条失败不中断，逐项回最终落盘值）。
+   *
+   * 入参 `ReclassifyApplyInput`；返回 `ReclassifyOutcomeItem[]`。
+   * ⚠️ 已搬盘但写库失败时**必须补偿搬回**（迁移顺序与 `kindMigrate` 同一纪律）。
+   */
+  applyReclassify: 'asset:applyReclassify',
   // ── 2026-10-30 存量大类迁移（P0：升级前被判成 model 的 CAD 图纸搬进 CAD/）──
   /**
    * **只读**探测：库里有几个资产「当前是 model、包内只有 CAD 图纸」待搬进 `CAD/`。
@@ -512,6 +528,41 @@ export const IPC = {
   fsCompressEntries: 'fs:compressEntries',
   /** invoke：Windows「打开方式」对话框（rundll32 OpenAs_RunDLL；失败落日志不抛）。 */
   fsOpenWith: 'fs:openWith',
+  // ── 2026-12-02 拖放路由 · 钉选落点的独立复制通道（docs/64 §2.2 R3-R5、docs/65 §1.2）──
+  //
+  // ⛔ **绝不能用 `import:paths` 顶替**：那条链路会解压、会按类型归档、会按
+  // `archiveDisposal` 把用户的源文件送进回收站。钉选落点的语义是"和资源管理器一样，
+  // 拖到哪个文件夹就放哪个文件夹" —— 原样、不进库、绝不动源文件（除非用户按了 Shift）。
+  /**
+   * invoke：把外部文件 / 文件夹复制（或移动）进钉选目录。
+   *
+   * 入参 `FsCopyIntoPinInput`（`pinId` + `dirRel` + `sources` + `mode` + `batchId`）。
+   * 守卫链 G1-G12 见 `main/pinnedCopy.ts`（库内源被拒、自嵌套被拒、重名 ` (2)` 永不覆盖）。
+   * 返回 `FsCopyIntoPinResult`：**部分失败不整批失败**（同 `fs:trashEntries` 口径），
+   * **永不 reject**。
+   */
+  fsCopyIntoPin: 'fs:copyIntoPin',
+  /** invoke：取消一个进行中的复制 / 移动批次（条目边界生效；已完成的**不回滚**）。 */
+  fsCancelCopyBatch: 'fs:cancelCopyBatch',
+  /**
+   * main → renderer：复制 / 移动进度（**按条目**，不是按字节）。
+   * 载荷 `FsCopyProgressEvent`；渲染层按 `batchId` 过滤（同一时刻可能有多个批次）。
+   */
+  fsCopyProgress: 'fs:copyProgress',
+  // ── 2026-12-02 系统剪贴板（钉选目录的复制 / 剪切 / 粘贴，docs/25 TODO-16）──────
+  //
+  // ⛔ 不用 Electron 的 `clipboard.writeBuffer('CF_HDROP')`：那写的是**自定义格式**，
+  // 系统与资源管理器都读不到，而且全程不报错。走 PowerShell 子进程（见
+  // `main/clipboardFiles.ts` 头注释与 `resources/ps/clipboard-files.ps1`）。
+  /**
+   * invoke：把一组文件路径写进**系统**剪贴板，`effect` 决定复制(1) / 剪切(2)。
+   *
+   * 剪切**只写标记、不删文件**（Windows 语义：源在粘贴那一刻才由接收方处理）。
+   * 失败收口 `{ok:false, reason, error}`，**永不 reject**；超时 10s 后降级。
+   */
+  fsClipboardWrite: 'fs:clipboardWrite',
+  /** invoke：读回剪贴板里的文件列表 + 剪切标记（判空**必须**走这条，别用 availableFormats） */
+  fsClipboardRead: 'fs:clipboardRead',
   /**
    * invoke：取钉选目录里**一个文件**的缩略图（图标视图预览，主进程链路）。
    *
@@ -692,6 +743,171 @@ export interface FsOpenWithInput extends FsDirScopedInput {
   name: string
 }
 
+/* ── 钉选落点：复制 / 移动通道（docs/64 §2.2 R3-R5、§6 决策 2）──────────────────
+ *
+ * 这组类型的语义只有一条：**原样搬文件**。不解压、不进库、不改名（除重名追加序号）、
+ * 不碰源文件（`mode:'copy'`）。所有"归档判断"都不在这里出现 —— 那是导入链路的事。
+ */
+
+/**
+ * `fs:copyIntoPin` 入参。
+ *
+ * `dirRel` 空串 = 钉选根；`sources` 是**渲染层给的绝对路径**（不可信：main 逐条过
+ * G5-G9，含"不在库内""不是目标目录祖先""单段名合法"三道）。
+ */
+export interface FsCopyIntoPinInput {
+  pinId: string
+  dirRel: string
+  sources: string[]
+  mode: 'copy' | 'move'
+  /** 仅 mode=move 且 rename 失败时生效：copy=保留源（拖拽），trash=源进回收站（剪切） */
+  moveFallback?: 'copy' | 'trash'
+  /** 渲染层 `crypto.randomUUID()` 生成；主进程用它做取消句柄 + 进度关联（并校验格式） */
+  batchId: string
+}
+
+/** 一个成功落位的条目 */
+export interface FsPlacedItem {
+  /** 源文件名（展示用；移动失败回退后仍然是这个名字） */
+  sourceName: string
+  /** 最终落盘名（重名时带 ` (2)`） */
+  name: string
+  renamed: boolean
+  isDir: boolean
+  /**
+   * true = 请求了移动但**已回退为复制**（跨盘 / 被占用 / 只读 / 无权限），**源文件仍在**。
+   * 渲染层必须明示（PRD §3.3「移动失败，已改为复制…源文件仍在原处」），
+   * 否则用户回下载目录找不到源文件会以为丢了。
+   */
+  modeFallback: boolean
+  /**
+   * 仅在「剪切」跨盘回退时可能为 true：源文件**已进系统回收站**。
+   * false / 缺省 = 源仍在原处（复制语义，或回收站失败 —— 两种都要如实说）。
+   */
+  sourceTrashed?: boolean
+  size?: number
+}
+
+/** 一个失败条目 */
+export interface FsCopyFailedItem {
+  sourceName: string
+  /** 中文单行（可直接展示，永不泄露系统英文串） */
+  message: string
+}
+
+/**
+ * `fs:copyIntoPin` 返回：`ok:true` 只表示**批次跑完了**，个别条目失败在 `failed` 里。
+ *
+ * `cancelled:true` = 用户中途取消；`placed` 里**已完成的不回滚**（PRD §3.5：
+ * 删用户刚放进来的文件、或把已移走的再搬回去，都是二次风险）。
+ */
+export type FsCopyIntoPinResult =
+  | {
+      ok: true
+      batchId: string
+      placed: FsPlacedItem[]
+      failed: FsCopyFailedItem[]
+      /**
+       * 源文件本来就在目标目录里、因此**什么也没做**的条目（源名）。
+       *
+       * 必须单独一档而不是塞进 `failed`：按 PRD §3.5「同目录自投放」这**不是失败**
+       * （复制会造出无意义的 `名字 (2)`，移动是空操作），塞进 failed 会让结果条说
+       * "N 项失败"，用户以为出了问题。渲染层把它喂给
+       * `pinnedDrop.summarizePinnedDrop({ sameDir: result.sameDir.length })`。
+       */
+      sameDir?: string[]
+      cancelled: boolean
+      copied: number
+      moved: number
+    }
+  | FsWriteFailure
+
+/** `fs:copyProgress` 事件载荷（按条目） */
+export interface FsCopyProgressEvent {
+  batchId: string
+  done: number
+  total: number
+  /** 正在处理的条目名（结果条只显示 N/M，这里供排障） */
+  currentName: string
+}
+
+/** `fs:cancelCopyBatch` 入参 */
+export interface FsCancelCopyBatchInput {
+  batchId: string
+}
+
+/** `fs:cancelCopyBatch` 返回：`ok:true` 表示已置位（批次可能已在收尾，不保证一定停下） */
+export type FsCancelCopyBatchResult = { ok: true } | FsWriteFailure
+
+/* ── 系统剪贴板里的文件列表（docs/25 TODO-16）──────────────────────────────── */
+
+/** `fs:clipboardWrite` 入参 */
+export interface ClipboardWriteInput {
+  pinId: string
+  dirRel: string
+  /**
+   * 单段条目名（≤500；main 逐条 `validateEntryName` 后与 `dirRel` 拼成绝对路径）。
+   *
+   * ⚠️ 为什么**不传绝对路径**：渲染层根本不知道钉选根的绝对路径（`fs:listDir` 只回名字），
+   * 让它猜就等于把"路径从哪来"这件事从白名单里拿掉。按名字传，与其它所有 `fs:*`
+   * 写通道同一口径（id 白名单 + `resolveWithinPinRoot` + 单段名校验）。
+   */
+  names: string[]
+  effect: 'copy' | 'cut'
+}
+
+/** `fs:clipboardWrite` 返回：**永不 reject** */
+export type ClipboardWriteResult = { ok: true; count: number } | FsWriteFailure
+
+/**
+ * `fs:clipboardRead` 返回。
+ *
+ * `available:false` = 本机拿不到文件剪贴板（没有 PowerShell / 脚本缺失 / 超时）——
+ * 渲染层必须把「粘贴」置灰并给一句说明，而不是当成"剪贴板是空的"。
+ */
+export interface ClipboardReadResult {
+  available: boolean
+  files: string[]
+  /** `null` = 没有 `Preferred DropEffect` 标记（从别的程序复制的普通文件列表） */
+  effect: 'copy' | 'cut' | null
+  /** 中文单行（仅 `available:false` 时有值） */
+  error: string | null
+}
+
+/* ── 重新归类（docs/64 §5.3、docs/65 §3.3/§3.4）─────────────────────────────
+ *
+ * 两个通道的入参都只有「哪几条 + 改成什么大类」：
+ * - **不接受路径**（库根由 main 从 settings 取，防渲染层被注入后传任意目录）；
+ * - **不接受分类名**（一级 / 二级由 main 用新词表重跑，见 docs/64 决策 3：
+ *   旧分类不保留，因为词表是按大类维护的，「模型/椅子」放到「CAD/」下没有意义）。
+ */
+
+/**
+ * `asset:planReclassify` 入参。
+ *
+ * **必须带上资产记录本身**（`assets`），不能只给 id：主进程没有 Dexie，光有 id
+ * 无从判断"这条资产有哪些文件、现在在哪个目录"（分类要按新大类重跑词表）。
+ * 这与 `library:detectKindMigration` 的既有做法一致（渲染层传记录、main 只做形状校验
+ * + 逐条 `isWithinRoot`）。
+ *
+ * `toKind` 已由 `targetKindOf` 把「材质」解析成 `texture` / `material`；
+ * main 侧仍会过一次白名单（`isValidTargetKind`），挡"渲染层被注入后传任意字符串"。
+ */
+export interface ReclassifyPlanInput {
+  assets: Asset[]
+  toKind: AssetKind
+}
+
+/**
+ * `asset:applyReclassify` 入参。与 plan 同形是**刻意**的：执行前 main 会按同一套
+ * 判据重新 plan 一次再执行（不信任渲染层回传的计划 —— 期间磁盘可能已被改动，
+ * 而且计划里的绝对路径过 IPC 回来也不该被当作可信输入）。
+ */
+export interface ReclassifyApplyInput {
+  assets: Asset[]
+  toKind: AssetKind
+}
+
 /**
  * 写通道失败的统一收口：`reason` 是**稳定枚举**（渲染层按它分支），`error` 是
  * 可直接展示的中文单行。**永不 reject** —— 所有失败形态都落在这一个形状里。
@@ -703,7 +919,9 @@ export interface FsOpenWithInput extends FsDirScopedInput {
  * - `no-7z`：本机没有 7-Zip，无法解压该格式；
  * - `not-archive`：目标不是可识别的压缩包扩展名；
  * - `too-many`：一次批量操作的条目数超上限（500）；
- * - `system-fallback-failed`：7z 缺失走 PowerShell 降级压缩也失败了。
+ * - `system-fallback-failed`：7z 缺失走 PowerShell 降级压缩也失败了；
+ * - `no-space`：目标盘剩余空间不足（`fs:copyIntoPin` 的复制分支；移动分支不做这项预检 ——
+ *   `rename` 不占新空间，照抄预检会让"磁盘满了"时连一次纯改名都做不成）。
  */
 export type FsWriteFailureReason =
   | 'exists'
@@ -714,6 +932,7 @@ export type FsWriteFailureReason =
   | 'not-archive'
   | 'too-many'
   | 'system-fallback-failed'
+  | 'no-space'
 
 /** 写通道失败的统一形状（`reason` 供分支，`error` 供展示） */
 export interface FsWriteFailure {

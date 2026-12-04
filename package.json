@@ -1,6 +1,6 @@
 {
   "name": "idbox",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "ID BOX — 知末网模型/贴图压缩包拖入自动解压归档 + 本地分类浏览器",
@@ -66,6 +66,10 @@
       {
         "from": "plugin-src",
         "to": "plugin-src"
+      },
+      {
+        "from": "resources/ps",
+        "to": "ps"
       }
     ],
     "win": {

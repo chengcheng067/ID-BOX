@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { DROP_CLAIM_ATTR, DROP_CLAIM_ID_ATTR } from '../logic/dropRoute'
 import { useVault } from '../store'
 import { vaultUrl } from '../../shared/format'
 import {
@@ -114,6 +115,8 @@ export function CoverPicker({ asset, onClose }: { asset: Asset; onClose: () => v
       }}
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
+      /* 已占用落点：封面选择器里拖图 = 设封面（同上，claim 是兜底） */
+      {...{ [DROP_CLAIM_ATTR]: "local", [DROP_CLAIM_ID_ATTR]: "cover-picker" }}
     >
       <div className="flex flex-wrap items-center justify-center gap-2">
         <button

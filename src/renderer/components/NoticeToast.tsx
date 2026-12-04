@@ -3,6 +3,7 @@ import { useVault } from '../store'
 import { graceSecondsLeft } from '../logic/deleteFlow'
 import { resolveUndoTarget, shouldRenderBubble } from '../logic/noticeLifecycle'
 import { IconClose } from '../icons'
+import { BottomStackItem } from './BottomStack'
 
 /**
  * **屏幕底部居中的临时气泡**（2026-11-13 用户改口后的口径）。
@@ -34,6 +35,13 @@ import { IconClose } from '../icons'
  * 那种情况下队列会与之贴得很近甚至叠，但因为两者都只在各自有内容时渲染，实际同屏概率低。
  * ⚠️ 不许把气泡改成动态 bottom（会与队列互相抖）。锚点各自固定：气泡 `bottom-4`、队列 `bottom-16`。
  *
+ * ## 2026-12-03：定位交给 `BottomStack`（用户实测「两个气泡叠在一起」）
+ * 上面那套"各自固定锚点"在**底部还有别的浮层**时必然失效：多选浮条与钉选撤销条都在
+ * `bottom-16`（64px），正好落在气泡的 16–92px 区间里。现在气泡与它们共用
+ * `components/BottomStack` 那个 `flex-col-reverse` 的列（气泡 `order=1` = 最贴底），
+ * 谁在场谁占位，不再需要猜像素。`bottom-4` / `z-48` 这两个口径原样搬到了容器上。
+ * 切记：**不要**在这里再加 `fixed` / `bottom-*`，那会让它脱离堆叠列、重新开始互相压。
+ *
  * ## 层级
  * `z-48` = `logic/zStack.ts` 的 `Z_NOTICE_BUBBLE`：**高于舞台球 45、低于最底层弹窗 50**。
  * ⚠️ Tailwind 扫描式生成，类名必须写字面量 `z-48`（不能拼模板串），且 `48` 已同步登记进
@@ -53,7 +61,10 @@ import { IconClose } from '../icons'
  * ✕ 走新增的 `dismissNotice()` action，给用户一个手动关闭出口。
  *
  * ## 内容口径（与旧通栏逐字一致）
- * - 左/上：绿圆勾 + 结果文字；
+ * - 左/上：状态图标 + 结果文字。`noticeLevel === 'error'` → 红圆叉 + 红字（`text-danger`，
+ *   既有 token，未新造色）；否则绿圆勾 + 次级文字色。判据只有一条：**提示出现时用户的操作
+ *   有没有生效**（2026-12-03 用户实测：「失败了是不是前面该是叉叉？」）。
+ *   级别**只影响这一行**，下面的撤销条与消失计时不受任何影响；
  * - 右/下：撤销条——删除（「删除「资产名」」）或拖拽归类（「已归类 N 个到「一级 / 二级」」），
  *   蓝底「撤销 Ns」倒计时按钮，归零自动收尾。**不新造 toast**。
  * - 两个撤销条同时存在时**删除优先**：删除是「文件将消失」的不可逆动作，注意力先给它
@@ -67,6 +78,7 @@ import { IconClose } from '../icons'
  */
 export function NoticeToast() {
   const notice = useVault((s) => s.notice)
+  const noticeLevel = useVault((s) => s.noticeLevel)
   const dismissNotice = useVault((s) => s.dismissNotice)
   const pending = useVault((s) => s.pendingDelete)
   const undoDelete = useVault((s) => s.undoDelete)
@@ -110,6 +122,8 @@ export function NoticeToast() {
   const hasNotice = Boolean(notice)
   const hasDeleteGrace = pending !== null && pending.stage === 'grace'
   const hasAssignGrace = pendingAssign !== null
+  // 级别只决定图标与文字色（见下方 notice 那一行）；撤销条**不读**它。
+  const noticeIsError = noticeLevel === 'error'
 
   // 纯函数判据：三类内容任一在即渲染；两个撤销条同时存在时删除优先。
   if (!shouldRenderBubble(hasNotice, hasDeleteGrace, hasAssignGrace)) return null
@@ -131,17 +145,40 @@ export function NoticeToast() {
     : 'flex items-center justify-between gap-2.5'
 
   return (
-    <div className="pointer-events-none fixed bottom-4 left-1/2 z-48 -translate-x-1/2">
+    // 2026-12-03：定位搬到 `BottomStack`（底部统一堆叠列，order=1 = 最贴底那一条）。
+    // 原来这里是 `fixed bottom-4 left-1/2 z-48 -translate-x-1/2`：与多选浮条 / 钉选撤销条
+    // （`bottom-16`）必然重叠 —— 16–92px 区间盖住了 64px 起的浮条。堆叠列让"谁在场谁占位"。
+    <BottomStackItem order={1}>
       <div className="pointer-events-auto flex w-[min(420px,calc(100vw_-_48px))] flex-col gap-2.5 rounded-modal border border-panel-line bg-card px-4 py-3.5 shadow-modal">
-        {/* 上：绿圆勾 + 结果文字 + 手动关闭 ✕（走状态层 dismissNotice，按 id 校验） */}
+        {/* 上：状态图标 + 结果文字 + 手动关闭 ✕（走状态层 dismissNotice，按 id 校验）
+            `info` = 绿圆勾（操作已生效）；`error` = 红圆叉 + 红字（操作没生效）。
+            2026-12-03 用户实测：上一版只有绿勾，出现「✅ 写入系统剪贴板失败」的自相矛盾。
+            只换图标与文字色 —— 布局、撤销条、消失计时一个字没动。 */}
         {hasNotice && (
           <div className="flex items-start gap-2.5">
-            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-success text-white">
-              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M20 6L9 17l-5-5" />
-              </svg>
+            <span
+              className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${
+                noticeIsError ? 'bg-danger-tint text-danger' : 'bg-success text-white'
+              }`}
+              aria-hidden="true"
+            >
+              {noticeIsError ? (
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M18 6L6 18" />
+                  <path d="M6 6l12 12" />
+                </svg>
+              ) : (
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M20 6L9 17l-5-5" />
+                </svg>
+              )}
             </span>
-            <span className="min-w-0 flex-1 break-words text-[13px] leading-5 text-secondary">
+            <span
+              className={`min-w-0 flex-1 break-words text-[13px] leading-5 ${
+                noticeIsError ? 'text-danger' : 'text-secondary'
+              }`}
+              role={noticeIsError ? 'alert' : 'status'}
+            >
               {notice}
             </span>
             <button
@@ -187,7 +224,7 @@ export function NoticeToast() {
           </div>
         )}
       </div>
-    </div>
+    </BottomStackItem>
   )
 }
 

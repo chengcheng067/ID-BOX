@@ -974,19 +974,41 @@
      40 的依据：首页这些浮层的 z 值见 `HomeCover.tsx` 的注释，过场遮罩是 70，
      本节点只要在同页元素之上、遮罩之下即可。 */
   z-index: 40;
-  transform-origin: 50% 50%;
-  /* A 段：飞到正中。translate 在前、scale 在后 —— 位移量就是屏幕 px 的中心差，不参与缩放 */
-  transform: translate(var(--gf-exit-x, 0px), var(--gf-exit-y, 0px)) scale(var(--gf-exit-s, 1));
+  /* ★ 2026-12-01 第二次修：放大方式从 `transform: scale()` 换成 `zoom`。
+     第一版只把 `will-change: transform` 摘掉，真机仍然糊 —— 因为 Chromium 对
+     transform 动画是按**动画起始时的 scale** 栅格化一次，之后只做矩阵变换，
+     中途无论怎么改 will-change 都不会重新栅格化。
+     4× 像素级截图实测（同一张卡、同一放大倍数 1.5）：
+       · transform: scale(1.5) → 玻璃磨砂纹理糊成一片、clip 轮廓边缘发软（位图拉伸）；
+       · zoom: 1.5           → 颗粒与轮廓锐利，内部按 1.5 倍重新布局 + 栅格化。
+     两者最终的盒子尺寸（226×181 @1440 窗）与 label 位置逐像素一致，所以换法不改观感
+     只改清晰度。代价：zoom 改变元素在 flex 行里的占位尺寸、过渡期间每帧重排。
+     ⚠️ zoom 从左上角放大（不是绕中心），所以位移要①除以 zoom 抵消坐标系放大，
+       ②再减掉半个尺寸差把"中心不动"补回来，否则卡片会向右下漂。
+       w/2 = 170px、h/2 = 136px 来自 340×272 的固定几何。 */
+  zoom: var(--gf-exit-s, 1);
+  transform: translate(
+    calc(
+      (var(--gf-exit-x, 0px) - 170px * var(--gf-scale) * (var(--gf-exit-s, 1) - 1)) /
+        var(--gf-exit-s, 1)
+    ),
+    calc(
+      (var(--gf-exit-y, 0px) - 136px * var(--gf-scale) * (var(--gf-exit-s, 1) - 1)) /
+        var(--gf-exit-s, 1)
+    )
+  );
   /* ⚠️ 360ms 与 `HomeCover.tsx` 的 EXIT_FLY_MS 是一对，改一处必须改另一处 */
-  transition: transform 360ms var(--gf-ease);
+  transition:
+    transform 360ms var(--gf-ease),
+    zoom 360ms var(--gf-ease);
   /* B 段：600ms 起 280ms 晕开。`both` 保证 0–600ms 这段按 0% 帧算（blur 0 / opacity 1），
      也就是"飞与停"的全程都不会被动过一个像素。 */
   animation: gf-folder-dissolve 280ms ease-in 600ms both;
   /* 退场期间不再接受指针（避免双击两下把过场叠两次）。
      真正的点击拦截在上层遮罩（z-70），这条只是就地兜一道。 */
   pointer-events: none;
-  /* 只提 transform / filter：both 都会被合成层吃掉，不加会掉帧 */
-  will-change: transform, filter, opacity;
+  /* 放大已交给 zoom（布局层），这里只给淡出留一个合成层提示。 */
+  will-change: opacity;
 }
 
 /**
@@ -1136,7 +1158,19 @@
    （飞向正中的那一张横向目标是视口中心、永远在带子内部，本来就不会被横切；
    这条对它是**顺带的对称保险**，别据此把 420 改小 —— 纵向那 420 是它的刚需。） */
 .hc-root[data-leaving='true'] .hc-folder-scroll {
-  --hc-scroll-pad-top: 420px;
+  /* ★ 2026-12-01 修「大窗口下飞行的卡被顶部平切」：
+     原来这里写死 420px。420 是按 1080 高的窗口算的（飞行距离 wrapTop → 视口中心
+     只有 ~200px），但**飞行距离随窗口高度线性增长**：窗口越高，排越靠底、视口中心
+     越远，420 就不够了。
+     真机实测（双击进入分类，逐帧采样卡顶边与 padding-box 顶边之差）：
+       1440×900  +194px 余量   1680×1050  +121
+       1920×1200 +46            1920×1440  **−74（已被切 74px，约卡片 38%）**
+       2560×1440 −74            窗口再高会继续恶化 → 就是用户说的"切掉一半或 2/3"
+     改成 `max(420px, 60vh)`：小窗口口径与原来一致（60vh < 420 时仍是 420），
+     大窗口按视口高度线性放大。60vh 的余量足够覆盖到 2160 高（4K 竖屏）：
+       需要的 pad ≈ wrapTop − vh/2 + 卡片半高×1.5，2160 高时约 917px < 60vh=1296。
+     底部保持 420：卡片只向视口中心飞，不会有向下的行程。 */
+  --hc-scroll-pad-top: max(420px, 60vh);
   --hc-scroll-pad-bottom: 420px;
   --hc-scroll-pad-left: 420px;
   --hc-scroll-pad-right: 420px;

@@ -96,7 +96,13 @@ const LOCAL_PRESERVED = [
   'importedAt',
   'updatedAt',
   // 分类判定依据（docs/35 §6.3）：磁盘上没有"置信度"这种东西，rescan 无权改写
-  'classifyReview'
+  'classifyReview',
+  // 用户定案的大类（2026-12-02 拖放路由「重新归类为…」，docs/64 §5.3 / docs/65 §1.3）：
+  // 归**本地保留**而不是磁盘权威 —— 磁盘只能说明"文件现在躺在哪个大类目录下"，
+  // 而这把锁恰恰是为了压过重扫的内容判定（扫出来的目录名与锁不一致时，锁失效逻辑
+  // 走带条件的 `droppedLocks`，不是"被 rescan 覆盖"）。若归到 DISK_AUTHORITATIVE，
+  // 下一次重扫就会把用户亲手选的 kind 冲掉，功能当天有效、隔天失效。
+  'kindLocked'
 ] as const
 
 /**
@@ -283,10 +289,11 @@ describe('Asset 字段归类表 —— 完整性', () => {
     const overlap = disk.filter((k) => (local as string[]).includes(k))
     expect(overlap).toEqual([])
     // 覆盖：编译期已经保证（UnclassifiedKey 必须是 never），这里钉住总数防手滑删行
-    // 36 = 34（docs/35 R-13）+ useCount + lastUsedAt（2026-10 使用统计，两个平铺字段）
-    expect(disk.length + local.length).toBe(36)
+    // 37 = 34（docs/35 R-13）+ useCount + lastUsedAt（2026-10 使用统计，两个平铺字段）
+    //      + kindLocked（2026-12-02 拖放路由：用户定案的大类，归本地保留）
+    expect(disk.length + local.length).toBe(37)
     expect(disk.length).toBe(17)
-    expect(local.length).toBe(19)
+    expect(local.length).toBe(20)
   })
 })
 

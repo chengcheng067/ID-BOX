@@ -190,9 +190,9 @@ export function NewProjectWizard({
     void window.modvault
       .homePinnedOpen(done.pinId)
       .then((err) => {
-        if (err) useVault.getState().setNotice(err)
+        if (err) useVault.getState().setNotice(err, 'error')
       })
-      .catch(() => useVault.getState().setNotice('打开文件夹失败，请重试'))
+      .catch(() => useVault.getState().setNotice('打开文件夹失败，请重试', 'error'))
   }
 
   return (

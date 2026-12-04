@@ -39,6 +39,7 @@ export function AssetContextMenu({
 }) {
   const assets = useVault((s) => s.assets)
   const openCategoryPicker = useVault((s) => s.openCategoryPicker)
+  const openReclassify = useVault((s) => s.openReclassify)
   const requestDelete = useVault((s) => s.requestDelete)
   const setFavorite = useVault((s) => s.setFavorite)
   const setNotice = useVault((s) => s.setNotice)
@@ -140,6 +141,8 @@ export function AssetContextMenu({
     onChangeCover: () => openDialog('cover'),
     onCustomRender: () => openDialog('render'),
     onAssignCategory: () => openCategoryPicker(ids),
+    // 「重新归类为…」：弹窗自己拉计划（plan 只读），这里只把选中的 id 递过去
+    onReclassify: () => openReclassify(ids),
     onToggleFavorite: (next) => {
       void setFavorite(ids, next)
     },
@@ -150,7 +153,7 @@ export function AssetContextMenu({
       void navigator.clipboard
         .writeText(single.name)
         .then(() => setNotice('已复制资产名'))
-        .catch(() => setNotice('复制失败：系统剪贴板不可用'))
+        .catch(() => setNotice('复制失败：系统剪贴板不可用', 'error'))
     },
     onCopyFolderPath: () => {
       // 复制的是**绝对文件夹路径**（资源管理器地址栏可直接粘贴）。剪贴板在个别
@@ -162,7 +165,7 @@ export function AssetContextMenu({
         .then(() =>
           setNotice(targets.length === 1 ? '已复制文件夹路径' : `已复制 ${targets.length} 条路径`)
         )
-        .catch(() => setNotice('复制失败：系统剪贴板不可用'))
+        .catch(() => setNotice('复制失败：系统剪贴板不可用', 'error'))
     },
     onKeepThis: () => {
       if (!single || dupCopies.length === 0) return

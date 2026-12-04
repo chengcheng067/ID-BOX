@@ -49,8 +49,14 @@ function samePrefsMap(a: PinnedViewPrefsMap, b: PinnedViewPrefsMap): boolean {
   return keys.every((key) => {
     const x = a[key]
     const y = b[key]
+    // ⚠️ 每个字段都要比：漏掉一个（比如 2026-12-01 新加的 `gridSize`）就会出现
+    // 「切了尺寸 → 别的设置落盘 → 守卫以为没差、不重贴 → 尺寸被旧值顶掉」的静默回退。
     return (
-      y !== undefined && x.view === y.view && x.sortKey === y.sortKey && x.sortDir === y.sortDir
+      y !== undefined &&
+      x.view === y.view &&
+      x.sortKey === y.sortKey &&
+      x.sortDir === y.sortDir &&
+      x.gridSize === y.gridSize
     )
   })
 }

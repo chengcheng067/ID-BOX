@@ -1,5 +1,6 @@
 import type { BallParamScales } from './ballParams'
 import type { ClassifyConfidence } from './classifyCrossCheck'
+import { DEFAULT_PINNED_LIST_NAME_WIDTH } from './listNameWidth'
 import { DEFAULT_PROJECT_TEMPLATES } from './projectTemplate'
 import type { PinnedViewPrefsMap } from './pinnedViewPrefs'
 
@@ -277,6 +278,29 @@ export interface Asset {
   id: string
   name: string
   kind: AssetKind
+  /**
+   * 用户**定过案**的大类（2026-12-02 拖放路由，docs/64 §5.3 / docs/65 §1.3）。
+   *
+   * `true` = 这条资产的 kind 由用户在「重新归类为…」里亲手选过，`rescan` 必须听它的
+   * （只按兼容性规则否决内容判定），不允许下一次重扫把用户的纠正冲掉 ——
+   * 否则功能"当天有效、下次重扫变回去"，等于没做。
+   *
+   * ## 为什么是 `kindLocked` 而不是复用 `classifyReview.decidedAt`
+   *
+   * `decidedAt` 记的是「三源交叉验证这条链路定案过」，它**同时被自动判定写**。
+   * 拿它当"用户锁"会让机器定案也获得否决重扫的权力（另一套语义），而且无法区分
+   * "用户改的"与"机器猜的"。两者生命周期也不同：`decidedAt` 决定"还要不要问用户"，
+   * `kindLocked` 决定"重扫听谁的"。
+   *
+   * ## 为什么**不升 Dexie 版本**
+   *
+   * 非索引字段（不参与筛选、不进 `.where()`），与 `renderParams` / `renderShape` /
+   * `zhimoId` 完全同处理：`assets` 的索引串里没有它，Dexie 读写普通属性不需要 schema
+   * 声明。后来人不要好心加 version(7) —— 升版只会多跑一次全表写，换不来任何查询能力。
+   *
+   * `undefined` = 未锁（存量记录全是这种，行为与改造前逐字节一致）。
+   */
+  kindLocked?: boolean
   /** 来源，如 知末网 / 3d66 / 手动导入 */
   source: string
   /** 绝对路径（普通属性，不是主键） */
@@ -1071,6 +1095,16 @@ export interface Settings {
    */
   pinnedViewPrefs: PinnedViewPrefsMap
   /**
+   * 钉选浏览器**列表视图「名称列」宽度**（px，2026-12-01 用户需求：
+   * 「列表里类型 / 大小 / 修改时间离文件名太远」，并要求「逻辑同文件资源管理器」）。
+   *
+   * 刻意**不放进** `pinnedViewPrefs`：那是按 pin 存的视图记忆，而列宽是用户对**表格**
+   * 的视觉习惯（资源管理器也是全局记一份），进那张 map 会出现「每个文件夹列宽都不一样」
+   * 的怪现象。缺键 / 脏值 → 360（见 `shared/listNameWidth.ts#clampPinnedListNameWidth`），
+   * 单项降级，不影响整份 settings.json。
+   */
+  pinnedListNameWidth: number
+  /**
    * 文件夹底纹映射（F-3，docs/60 §6.3）：key → 缓存文件名。
    *
    * key 命名空间（两空间互不碰撞）：素材大类卡 = `kind:<AssetKind|KindGroup>`、
@@ -1199,6 +1233,8 @@ export const DEFAULT_SETTINGS: Settings = {
   homePinnedFolders: [],
   // 视图 / 排序记忆默认空表 = 每个文件夹首次进入都是列表视图（与新增本功能前一致）
   pinnedViewPrefs: {},
+  // 列表名称列宽默认 360（见 shared/listNameWidth.ts 的取值理由）；老档缺键 → 也是 360
+  pinnedListNameWidth: DEFAULT_PINNED_LIST_NAME_WIDTH,
   homeFolderWallpaper: {},
   // 拖动排序默认空表 = 大类在前、钉选在后、虚卡末尾（与新增本功能前的排布逐字一致）
   homeFolderOrder: [],
@@ -1312,6 +1348,77 @@ export interface KindMoveResult {
   /** true = 目标已有同名资产，按 `uniqueName` 追加了序号 */
   renamed: boolean
   /** 失败原因（有值即失败；渲染层不写这条的 DB） */
+  error?: string
+}
+
+// ── 2026-12-02 拖放路由 · 「重新归类为…」纠错通道（docs/64 §5.3 / docs/65 §3.4）────
+//
+// 为什么要这条通道：类型判定是**猜**不是事实（HDR 以 .jpg / .png 流通是常态，
+// 数据层与普通贴图完全没区别）。补扩展名 / 加启发式都解决不了，正解是给用户一个
+// 能把"猜错的结论"改掉的出口 —— 改完还必须压过 rescan（靠 `Asset.kindLocked`）。
+//
+// 本组类型是 `asset:planReclassify` / `asset:applyReclassify` 两个 IPC 的载荷与返回，
+// **必须能过 structured clone**（禁函数字段，同 `KindMovePlan` 的纪律）。
+
+/**
+ * 弹窗里用户能选的四个目标（**≠ `AssetKind`**）。
+ *
+ * 为什么不直接暴露 `AssetKind`：「材质」是**板块**，落到 `texture`（贴图）还是
+ * `material`（材质预设）要看包里的主文件；而 `d5a` / `other` 不是用户可以主动选的
+ * 归类目标（前者是格式专属目录，后者是兜底）。把"用户能选什么"与"落库是什么"分开，
+ * 解析交给 `shared/classify.ts#targetKindOf`。
+ */
+export type ReclassifyChoice = 'model' | 'cad' | 'texture' | 'hdri'
+
+/** 计划里的一个待迁移项（**只读预演**，不产生任何磁盘动作） */
+export interface ReclassifyItem {
+  assetId: string
+  name: string
+  fromKind: AssetKind
+  /** 已由 `targetKindOf` 解析出的最终 kind（texture / material 在此分流） */
+  toKind: AssetKind
+  fromRelFolder: string
+  /** 目标 relFolder：首段 = `kindFolder(toKind)`，一级 / 二级 = 新词表重跑结果 */
+  toRelFolder: string
+  category1: string
+  category2: string
+  /** 目标目录已存在同名 → true（确认层据此预告"将自动改名为 名字-2"） */
+  willRename: boolean
+  /** true = 无需迁移（已在目标大类 / 在回收站 / 目录不在库内） */
+  skip: boolean
+  skipReason?: 'same-kind' | 'in-trash' | 'out-of-library' | 'missing'
+  /** 当前绝对路径（库内已校验） */
+  folder: string
+}
+
+/** `asset:planReclassify` 的返回（**纯数据**） */
+export interface ReclassifyPlan {
+  items: ReclassifyItem[]
+  scanned: number
+  toKind: AssetKind
+  /** 可迁移 / 跳过 的数量（确认层直接用，避免渲染层再统计一遍） */
+  migratable: number
+  skipped: number
+  /** 其中会因重名改名的数量 */
+  willRename: number
+  /** 其中分类会被重置为「未分类」的数量（必须在确认层明说，别让用户以为分类会跟着走） */
+  categoryReset: number
+}
+
+/** `asset:applyReclassify` 的逐项结果（主进程只回磁盘真相） */
+export interface ReclassifyOutcomeItem {
+  assetId: string
+  toKind: AssetKind
+  /** 最终落盘值（重名改名后与计划值不同） */
+  folder: string
+  name: string
+  relFolder: string
+  category1: string
+  category2: string
+  moved: boolean
+  renamed: boolean
+  skipped: boolean
+  /** 有值 = 磁盘没动（或已补偿回原位），渲染层**不得**写这一条的 DB */
   error?: string
 }
 
@@ -1501,6 +1608,19 @@ export interface RescanResult {
   assets: Asset[]
   /** 结构不符被跳过的目录/文件。UI 只需提示数量（「N 个目录结构异常已跳过」），明细供日志排查 */
   ignored: IgnoredEntry[]
+  /**
+   * 被 `kindLocked` 锁住、但**磁盘目录已不在该大类下**的资产（relFolder，posix）。
+   * 2026-12-02 拖放路由（docs/65 §1.3）。
+   *
+   * 语义：锁只否决"内容判定"，不否决"目录位置"（磁盘大类目录是 location 的唯一权威）。
+   * 用户把资产在资源管理器里从 `HDRI/` 拖到 `材质/` 之后，锁就不再适用 —— 此时按磁盘
+   * 目录重新归类，并把这个 relFolder 回传，渲染层负责**清掉它的 `kindLocked`** 并给一条
+   * 说明（否则这条记录会一直挂着一把永远不生效的锁）。
+   *
+   * **不复用 `IgnoredEntry`**：那是"结构不符被跳过"的统计口径（`store.rescan()` 按
+   * `reason === 'depth'` 切两段计数）；把"锁失效"塞进去会让「N 个位置是文件」变成假话。
+   */
+  droppedLocks?: string[]
 }
 
 // ── 2026-10-19 材质大类合并迁移（docs/14 §2.3，T-03） ─────────────────────

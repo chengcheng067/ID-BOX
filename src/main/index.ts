@@ -16,8 +16,15 @@ import { spawn } from 'node:child_process'
 import path from 'node:path'
 import {
   IPC,
+  type ClipboardReadResult,
+  type ClipboardWriteInput,
+  type ClipboardWriteResult,
+  type FsCancelCopyBatchInput,
+  type FsCancelCopyBatchResult,
   type FsCompressEntriesInput,
   type FsCompressEntriesResult,
+  type FsCopyIntoPinInput,
+  type FsCopyIntoPinResult,
   type FsEntry,
   type FsEntryThumbInput,
   type FsExtractArchiveInput,
@@ -54,6 +61,8 @@ import {
   type PinnedEntryThumbResult,
   type ProjectCreateInput,
   type ProjectCreateResult,
+  type ReclassifyApplyInput,
+  type ReclassifyPlanInput,
   type TemplateScanInput,
   type TemplateScanResult
 } from '../shared/ipc'
@@ -63,6 +72,7 @@ import {
   type AssignCategoryPayload,
   type AssignCategoryResult,
   type Asset,
+  type AssetKind,
   type CloseAnswer,
   type CloseAskPayload,
   type CloseBehavior,
@@ -78,6 +88,8 @@ import {
   type MergeMaterialAssetRef,
   type MergeMaterialPayload,
   type RendererLogPayload,
+  type ReclassifyOutcomeItem,
+  type ReclassifyPlan,
   type RenameFolderPlanItem,
   type SaveBallThumbPayload,
   type SetCoverImagePayload,
@@ -89,6 +101,8 @@ import {
   type UpdateInfo
 } from '../shared/types'
 import { loadSettings, normalizeSettings, saveSettings } from './settings'
+// TODO-15 T01：拆默认应用菜单（Windows Ctrl+W = Close Window），见 docs/67 §1.3
+import { installAppMenu } from './appMenu'
 import {
   exportLogsTo,
   flushLogsSync,
@@ -127,6 +141,17 @@ import { buildProjectPlan, createProjectDirs } from './projectCreate'
 import { scanTemplateFromDir } from './templateScan'
 import { readDirEntries, resolveWithinPinRoot } from './pinnedDirGuard'
 import {
+  clipboardScriptPath,
+  readClipboardFiles,
+  writeClipboardFiles
+} from './clipboardFiles'
+import {
+  FS_BATCH_MAX_ENTRIES,
+  cancelCopyBatch,
+  copyIntoPin,
+  isValidCopyBatchId
+} from './pinnedCopy'
+import {
   listPinnedTrash,
   moveToPinnedTrash,
   restorePinnedTrash
@@ -147,6 +172,12 @@ import {
 } from './archiveOps'
 import { SEVEN_ZIP_DOWNLOAD_URL } from '../shared/types'
 import { applyKindMigration, detectKindMigration, planKindMigration } from './kindMigrate'
+import {
+  applyReclassify,
+  isValidTargetKind,
+  planReclassify,
+  sanitizeReclassifyAssets
+} from './kindReclassify'
 import {
   detectMaterialMerge,
   manifestDirOf,
@@ -1514,6 +1545,10 @@ function bootstrap(): void {
     settings = await loadSettings()
     // 设置到手后校正日志级别（「记录详细日志」开关）
     setVerboseLogging(settings.verboseLogging)
+    // TODO-15 T01 · docs/67 §1.3：拆掉默认应用菜单（Windows 的 Ctrl+W = 关窗口）。
+    // ⚠️ 顺序铁律：settings 读完**之后**、createWindow() **之前**，并且必须早于渲染层绑
+    // Ctrl+W=关标签 —— 先绑键后拆菜单会让两个 Ctrl+W 竞争，调试期变成"有时关窗口"的怪 bug。
+    installAppMenu()
     serveVault(() => ({
       libraryDir: settings.libraryDir,
       thumbsDir: thumbsDir(),
@@ -1999,8 +2034,12 @@ ipcMain.handle(IPC.fsOpenEntry, async (_e, input: FsOpenEntryInput): Promise<FsO
 // - 失败一律收口 `{ok:false, reason, error:中文单行}`，**永不 reject**；
 //   守卫拒绝记 `ipc:guard` warn（与只读通道同一取证口径）。
 
-/** 批量写通道（`fs:trashEntries` / `fs:compressEntries`）单次条目数上限 */
-const FS_BATCH_MAX_ENTRIES = 500
+/**
+ * 批量写通道（`fs:trashEntries` / `fs:compressEntries` / `fs:copyIntoPin`）的单次条目数上限。
+ *
+ * ⚠️ 定义点已迁到 `main/pinnedCopy.ts`（那条通道的守卫 G10 也要用它 —— 一个常量两处
+ * 各写一遍，迟早出现"界面说 500、主进程拒 400"）。这里只 import，**不要**再写一份 500。
+ */
 
 /** 把一次 stat 结果转成 `FsEntry`（条目形状与 `fs:listDir` 完全一致） */
 function fsEntryOf(abs: string, name: string): FsEntry | null {
@@ -2431,6 +2470,185 @@ ipcMain.handle(IPC.fsOpenWith, (_e, input: FsOpenWithInput): FsOpenWithResult =>
     return { ok: false, error: '无法打开「打开方式」对话框' }
   }
 })
+
+/**
+ * `fs:copyIntoPin`（2026-12-02 拖放路由）：把**外部**文件 / 文件夹原样放入钉选目录。
+ *
+ * 为什么这条通道与 `import:paths` 并存而不合并：导入会解压、会按类型归档、还会按
+ * `archiveDisposal` 把用户的源文件送进回收站 —— 三者都不报错。钉选落点的语义是
+ * "和资源管理器一样，拖到哪个文件夹就放哪个文件夹"，必须是一条**完全独立**的通道
+ * （docs/64 §3.4、docs/65 §1.2）。
+ *
+ * 守卫分工（同既有 `fs:*` 写通道的取证口径）：
+ * - G1 钉选 id 白名单 → `resolvePinnedRootById`（不信渲染层路径）；
+ * - G2 `dirRel` 逐段 resolve + 前缀校验 → `resolveWithinPinRoot`；
+ * - G3-G12（库内目标 / 库内源 / 自嵌套 / 单段名 / 路径长度 / 批量上限 / 空间 / 重名）
+ *   全部收在 `main/pinnedCopy.ts#copyIntoPin`；
+ * - `batchId` 过 UUID 白名单（挡注入，也防两个批次互相取消错对象）。
+ *
+ * **永不 reject**：整批失败收口 `{ok:false, reason, error}`，条目级失败在 `failed[]`。
+ */
+ipcMain.handle(
+  IPC.fsCopyIntoPin,
+  async (e, input: FsCopyIntoPinInput): Promise<FsCopyIntoPinResult> => {
+    try {
+      const pinId = typeof input?.pinId === 'string' ? input.pinId : ''
+      const dirRel = typeof input?.dirRel === 'string' ? input.dirRel : ''
+      const mode = input?.mode === 'move' ? 'move' : 'copy'
+      const rawSources = Array.isArray(input?.sources) ? input.sources : []
+      const sources = rawSources.filter(
+        (s): s is string => typeof s === 'string' && s.length > 0 && !s.includes('\0')
+      )
+      // 有条目被判非法就**整批拒**，不要"默默少放几个" —— 用户拖了 3 个进来、
+      // 结果只进了 2 个且没有任何提示，是比报错更难查的失败。
+      if (sources.length !== rawSources.length) {
+        logWarn('ipc:guard', { channel: 'fs:copyIntoPin', reason: 'bad-source-path' })
+        return { ok: false, reason: 'invalid', error: '文件路径不合法，请重新拖动' }
+      }
+      // G1
+      const root = resolvePinnedRootById(pinId)
+      if (!root.ok) return { ok: false, reason: 'guard', error: root.error }
+      // G2
+      const dir = resolveWithinPinRoot(root.absPath, dirRel)
+      if (!dir.ok) {
+        logWarn('ipc:guard', { channel: 'fs:copyIntoPin', reason: 'out-of-root' })
+        return { ok: false, reason: 'guard', error: dir.error }
+      }
+      if (!isValidCopyBatchId(input?.batchId)) {
+        logWarn('ipc:guard', { channel: 'fs:copyIntoPin', reason: 'bad-batch-id' })
+        return { ok: false, reason: 'invalid', error: '批次标识不合法' }
+      }
+      if (sources.length === 0) {
+        return { ok: false, reason: 'invalid', error: '没有要放入的文件' }
+      }
+      const result = await copyIntoPin({
+        batchId: input.batchId,
+        targetDirAbs: dir.absPath,
+        sources,
+        mode,
+        // 剪贴板「剪切」跨盘时 = 复制 + 源进回收站（docs/25 定案 A）；拖拽恒为 copy
+        moveFallback: input?.moveFallback === 'trash' ? 'trash' : 'copy',
+        // 库根只从主进程自己的 settings 取：G3/G6 是"最后一类危险落点"的最终防线
+        libraryDir: typeof settings?.libraryDir === 'string' ? settings.libraryDir : '',
+        // 进度按条目推给**发起方窗口**（e.sender 而不是 win：多窗口/重载时更准）
+        onProgress: (ev) => {
+          try {
+            if (!e.sender.isDestroyed()) e.sender.send(IPC.fsCopyProgress, ev)
+          } catch {
+            /* 窗口在复制过程中关掉了：进度没人收，但复制本身要继续跑完 */
+          }
+        }
+      }, {
+        /*
+         * 剪贴板「剪切」跨盘时把源送进**回收站**（不是永久删）——docs/25 定案 A。
+         * 策略与其它删除链路同一份（`shell.trashItem` 优先，`trash` 包兜底）：
+         * 网络盘上 shell.trashItem 会失败，兜底能托住。
+         * ⚠️ 只有 `moveFallback === 'trash'` 时 `copyIntoPin` 才会调它 ——
+         * 拖拽 Shift 那条路（默认 'copy'）永远不会进来，源文件必须保留。
+         */
+        trashSource: async (src: string): Promise<boolean> => {
+          const failed = await trashPaths([src], trashStrategy)
+          return failed.length === 0
+        }
+      })
+      if (result.ok) {
+        logInfo('fs:copyIntoPin', {
+          dirRel,
+          mode,
+          placed: result.placed.length,
+          failed: result.failed.length,
+          sameDir: result.sameDir?.length ?? 0,
+          cancelled: result.cancelled
+        })
+      } else {
+        logWarn('fs:copyIntoPin-rejected', { reason: result.reason })
+      }
+      return result
+    } catch (err) {
+      logError('fs:copyIntoPin-failed', { err: err instanceof Error ? err.message : String(err) })
+      return { ok: false, reason: 'io', error: '放入失败，请重试' }
+    }
+  }
+)
+
+/**
+ * `fs:cancelCopyBatch`：取消一个进行中的复制 / 移动批次（条目边界生效）。
+ *
+ * 幂等：批次已经跑完 / 从未存在都返回 `{ok:true}` —— 用户在结果条消失前点取消
+ * 不该看到一个"找不到批次"的错误。
+ */
+ipcMain.handle(
+  IPC.fsCancelCopyBatch,
+  (_e, input: FsCancelCopyBatchInput): FsCancelCopyBatchResult => {
+    const res = cancelCopyBatch(input?.batchId)
+    if (!res.ok) return { ok: false, reason: 'invalid', error: res.error }
+    logInfo('fs:cancelCopyBatch', { batchId: typeof input?.batchId === 'string' ? input.batchId : '' })
+    return { ok: true }
+  }
+)
+
+// ── 2026-12-02 系统剪贴板（钉选目录的复制 / 剪切 / 粘贴，docs/25 TODO-16）────────
+//
+// ⛔ 不用 Electron 的 `clipboard.writeBuffer('CF_HDROP')`：那写的是**自定义格式**，
+// 系统与资源管理器都读不到，而且**全程不报错**（写入成功、readBuffer 也读得回）。
+// 判据只有一条：`Get-Clipboard -Format FileDropList` 读得到 / 资源管理器能粘出来。
+// ⇒ 走 PowerShell 子进程（见 `main/clipboardFiles.ts` 头注释）。
+
+/** 剪贴板脚本路径（打包态在 `<resources>/ps/`，开发态回落到仓库 `resources/ps/`） */
+function clipboardPs1(): string {
+  return clipboardScriptPath({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath()
+  })
+}
+
+/**
+ * `fs:clipboardWrite`：把文件路径写进系统剪贴板（复制=1 / 剪切=2）。
+ *
+ * - 剪切**只写标记、不删文件**：源在"粘贴那一刻"才由接收方处理（Windows 语义）。
+ *   我们作为**发出方**时绝不加删除逻辑 —— 那是资源管理器的事（docs/25 P1 / 该节禁令）；
+ * - 超时 10s、失败降级 `{ok:false, reason:'io'}`，**永不 reject**（菜单不能挂在子进程上）。
+ */
+ipcMain.handle(
+  IPC.fsClipboardWrite,
+  async (_e, input: ClipboardWriteInput): Promise<ClipboardWriteResult> => {
+    const effect = input?.effect === 'cut' ? 'cut' : 'copy'
+    // 路径由 main 自己拼（渲染层只给 pinId + dirRel + 单段名）——与其它 fs:* 写通道同口径
+    const pinId = typeof input?.pinId === 'string' ? input.pinId : ''
+    const dirRel = typeof input?.dirRel === 'string' ? input.dirRel : ''
+    const names = Array.isArray(input?.names) ? input.names.filter((n) => typeof n === 'string') : []
+    const root = resolvePinnedRootById(pinId)
+    if (!root.ok) return { ok: false, reason: 'guard', error: root.error }
+    const dir = resolveWithinPinRoot(root.absPath, dirRel)
+    if (!dir.ok) {
+      logWarn('ipc:guard', { channel: 'fs:clipboardWrite', reason: 'out-of-root' })
+      return { ok: false, reason: 'guard', error: dir.error }
+    }
+    const paths: string[] = []
+    for (const name of names) {
+      const guard = resolveEntryPath(root.absPath, dirRel, name)
+      if (!guard.ok) return { ok: false, reason: 'invalid', error: guard.error }
+      paths.push(guard.absPath)
+    }
+    const res = await writeClipboardFiles({ paths, effect }, clipboardPs1())
+    if (!res.ok) {
+      logWarn('fs:clipboardWrite-failed', { error: res.error })
+      return { ok: false, reason: 'io', error: res.error }
+    }
+    logInfo('fs:clipboardWrite', { count: res.count, effect: res.effect })
+    return { ok: true, count: res.count }
+  }
+)
+
+/**
+ * `fs:clipboardRead`：读回文件列表 + 剪切标记（判空**必须**走这条，
+ * `clipboard.availableFormats()` 看不到从资源管理器复制来的文件列表）。
+ * 失败时 `available:false`，渲染层据此把「粘贴」置灰并说明原因。
+ */
+ipcMain.handle(IPC.fsClipboardRead, (): Promise<ClipboardReadResult> =>
+  readClipboardFiles(clipboardPs1())
+)
 
 /**
  * `fs:entryThumb`（图标视图缩略图）：取钉选目录里一个文件的预览图。
@@ -2925,7 +3143,22 @@ ipcMain.handle(
   }
 )
 
-ipcMain.handle(IPC.rescan, () => rescanLibrary(settings.libraryDir))
+ipcMain.handle(IPC.rescan, (_e, locks?: unknown) => {
+  // 用户定案的大类锁（2026-12-02 拖放路由）：渲染层传 `[folderLower, kind][]`，
+  // 这里还原成 Map 交给扫描器。**key 统一小写**（Windows 路径大小写不敏感），
+  // 与 `rescan.ts` 里的 `folder.toLowerCase()` 对齐 —— 两边算法不一致就等于没锁。
+  const kindLocks = new Map<string, AssetKind>()
+  if (Array.isArray(locks)) {
+    for (const pair of locks) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue
+      const [folder, kind] = pair
+      if (typeof folder !== 'string' || folder.length === 0) continue
+      if (typeof kind !== 'string') continue
+      kindLocks.set(folder.toLowerCase(), kind as AssetKind)
+    }
+  }
+  return rescanLibrary(settings.libraryDir, kindLocks.size > 0 ? { kindLocks } : undefined)
+})
 ipcMain.handle(IPC.sevenZipPath, () => settings.sevenZipPath ?? findSevenZip())
 
 // ── SketchUp 插件收件箱（docs/probe/su-export-to-idbox.md · 方案 A）─────────
@@ -3604,6 +3837,75 @@ ipcMain.handle(IPC.applyKindMigration, async (_e, raw?: unknown) => {
     scanned: plan.scanned
   })
   return results
+})
+
+// ── 2026-12-02 拖放路由 · 「重新归类为…」（docs/64 §5.3 / docs/65 §1.4）────────
+//
+// 两条通道的分工（与 `library:detectKindMigration` / `applyKindMigration` 同构）：
+//   plan  → **只读预演**（stat / readdir），给确认层出"N 迁移 / M 跳过 / K 改名"
+//   apply → 先写快照、再逐条搬盘，回传**最终落盘值**（Dexie 由渲染层写）
+//
+// 入参都带 `assets` 而不是 id：主进程没有 Dexie，光有 id 无从判断"这条资产有哪些文件"。
+// 形状由 `sanitizeReclassifyAssets` 校验（**不按库根过滤** —— 否则"库外"这一档跳过原因
+// 会凭空消失，用户看到的总数对不上）；真正的库内校验在 `planReclassify`（标记 skip）
+// 与 `applyReclassify`（第二道 `isWithinRoot`，因为计划是 IPC 回来的纯数据）里各做一次。
+
+/**
+ * 只读预演。**零写入**（不建目录、不写快照、不搬盘），可以安全地被 UI 反复调用。
+ * 非法入参返回空计划（IPC 口径：永不 reject），并记一条 `ipc:guard` warn。
+ */
+ipcMain.handle(IPC.planReclassify, async (_e, input: ReclassifyPlanInput): Promise<ReclassifyPlan> => {
+  const assets = sanitizeReclassifyAssets(input?.assets)
+  if (!isValidTargetKind(input?.toKind)) {
+    logWarn('ipc:guard', { channel: 'planReclassify', reason: 'bad-target-kind' })
+    return { items: [], scanned: assets.length, toKind: 'other', migratable: 0, skipped: 0, willRename: 0, categoryReset: 0 }
+  }
+  return planReclassify(assets, input.toKind, settings.libraryDir)
+})
+
+/**
+ * 执行。**不接受渲染层回传的计划**：按同一套判据重新 plan 一次再执行
+ * （期间磁盘可能已被改动；且计划里的绝对路径过 IPC 回来不该被当作可信输入）。
+ */
+ipcMain.handle(IPC.applyReclassify, async (_e, input: ReclassifyApplyInput): Promise<ReclassifyOutcomeItem[]> => {
+  const assets = sanitizeReclassifyAssets(input?.assets)
+  if (!isValidTargetKind(input?.toKind)) {
+    logWarn('ipc:guard', { channel: 'applyReclassify', reason: 'bad-target-kind' })
+    return []
+  }
+  const plan = await planReclassify(assets, input.toKind, settings.libraryDir)
+  if (plan.migratable === 0) return plan.items.map((item) => ({
+    assetId: item.assetId,
+    toKind: item.toKind,
+    folder: item.folder,
+    name: item.name,
+    relFolder: item.fromRelFolder,
+    category1: item.category1,
+    category2: item.category2,
+    moved: false,
+    renamed: false,
+    skipped: true
+  }))
+  logInfo('kind-reclassify:start', {
+    toKind: plan.toKind,
+    migratable: plan.migratable,
+    skipped: plan.skipped,
+    willRename: plan.willRename
+  })
+  const outcomes = await applyReclassify(plan, {
+    libraryDir: settings.libraryDir,
+    snapshotDir: app.getPath('userData'),
+    onWarn: (m, ctx) => logWarn(m, ctx)
+  })
+  const failed = outcomes.filter((o) => o.error !== undefined).length
+  const renamed = outcomes.filter((o) => o.renamed).length
+  logInfo('kind-reclassify:done', {
+    moved: outcomes.filter((o) => o.moved).length,
+    renamed,
+    failed,
+    skipped: outcomes.filter((o) => o.skipped).length
+  })
+  return outcomes
 })
 
 // ── 2026-10-19 材质大类合并（docs/14 §2.3，T-03） ──────────────────────

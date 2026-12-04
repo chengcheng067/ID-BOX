@@ -118,11 +118,18 @@ describe('接线 · 双击钉选卡进应用内浏览（不再弹资源管理器
     expect(src).not.toMatch(/label:\s*'打开'/)
   })
 
-  it('App：浏览器按 pinId/name 挂载、HomeCover 与浏览器互斥、关闭即回首页', () => {
+  it('App：浏览器按 tabId/pinId 挂载、标签栏与内容区两个独立条件（T02 v1.1）', () => {
     const src = stripComments(readSrc('src/renderer/App.tsx'))
     expect(src).toContain('PinnedFolderBrowser')
     expect(src).toContain('browseHomePinnedFolder')
-    expect(src).toContain('setPinnedBrowser(null)')
+    // v1.0 的 setPinnedBrowser(null) 已被"回首页只改 activeId、保留 tabs"取代
+    expect(src).not.toContain('setPinnedBrowser(null)')
+    expect(src).toContain('useState<PinnedTabsState>(EMPTY_TABS)')
+    expect(src).toContain('pinnedTabs.tabs.length > 0 ? (')
+    expect(src).toContain('activeTab !== null ? (')
+    expect(src).toContain('<PinnedTabs')
+    expect(src).toContain('key={activeTab.id}')
+    expect(src).toContain('onExitReady={handleExitReady}')
     expect(src).toContain('onOpenPinned={browseHomePinnedFolder}')
     expect(src).toContain('onRevealPinned={openHomePinnedFolder}')
     // 兜底出口仍接 homePinnedOpen（右键菜单），且绝不借 openPath / reveal 通道
@@ -216,31 +223,34 @@ describe('接线 · 右键菜单脱离 transform 祖先（portal 到 body）', (
 })
 
 /**
- * 导航行顺序守卫（2026-11-25 用户需求：「把文件夹的"回到首页"按钮放到"上一级"的
- * 前面去」）。
+ * 回首页入口位置守卫（2026-11-25 首版：导航行最左；**2026-12-03 T02 迁移**）。
  *
- * 三件事一起钉：
- * ① 回首页在导航行**最左**（在 goUp 之前）；
- * ② 导航行里只有**一颗**回首页 —— 右侧旧入口不得回潮（否则出现两个入口）；
- * ③ 点击仍走 `requestClose`（150ms 退场动画的唯一退出路径），不得直连 onClose。
+ * v1.1「回首页保留标签」要求标签栏常驻，唯一的「回首页」按钮随之迁到标签栏最左
+ * （docs/67 §6.3）。浏览器导航行只剩 `← 上一级` / `→ 前进` / 面包屑；错误卡按钮
+ * 文案按 `isOnlyTab` 切换，但退出仍只走 `requestClose` → `onExitReady('close')`。
  */
-describe('接线 · 回首页在导航行最左（上一级之前）+ 走 requestClose', () => {
+describe('接线 · 回首页入口已迁到标签栏（浏览器导航行不再有）', () => {
   const src = stripComments(readSrc('src/renderer/components/home/PinnedFolderBrowser.tsx'))
+  const tabs = stripComments(readSrc('src/renderer/components/home/PinnedTabs.tsx'))
 
-  it('回首页排在 goUp 之前，且导航行内只有一颗', () => {
-    const firstHome = src.indexOf('onClick={requestClose}')
+  it('导航行没有回首页按钮，上一级仍在原位', () => {
     const firstUp = src.indexOf('onClick={goUp}')
-    const toolRow = src.indexOf('pb-2.5 pt-2') // 工具行容器（导航行的下一段）
-    expect(firstHome, '导航行必须有回首页按钮').toBeGreaterThanOrEqual(0)
-    expect(firstUp, '导航行必须有上一级按钮').toBeGreaterThan(firstHome)
+    const toolRow = src.indexOf('pb-2.5 pt-2')
+    expect(firstUp, '导航行必须有上一级按钮').toBeGreaterThanOrEqual(0)
     expect(toolRow).toBeGreaterThan(firstUp)
+    const navBlock = src.slice(firstUp, toolRow)
+    expect(navBlock).not.toContain('title="返回首页（Esc）"')
+    expect(navBlock).not.toContain('<IconHome')
+    expect(navBlock).not.toContain('onClick={onClose}')
+  })
 
-    const navBlock = src.slice(firstHome, toolRow)
-    expect(navBlock, '回首页必须走统一退场函数').toContain('onClick={requestClose}')
-    expect(navBlock).toContain('title="返回首页（Esc）"')
-    // 只数按钮文案（`>回首页`）；标题 "返回首页" 不算第二个入口
-    expect(navBlock.match(/>\s*回首页/g) ?? [], '右侧旧入口不得回潮（会出现两个入口）').toHaveLength(1)
-    expect(navBlock, '不得绕过 requestClose 直接 onClose').not.toContain('onClick={onClose}')
+  it('唯一入口在标签栏；浏览器退出仍走统一退场函数', () => {
+    expect(tabs).toContain('title="返回首页（Esc）"')
+    expect(tabs).toContain('onClick={onHome}')
+    expect(stripComments(readSrc('src/renderer/App.tsx'))).toContain('onHome={requestHomeView}')
+    expect(src).toContain("requestExit('close')")
+    expect(src).toContain("isOnlyTab ? '回首页' : '关闭此标签'")
+    expect(src).toContain("requestExit('home')")
   })
 })
 

@@ -144,6 +144,7 @@ export function ContextMenu({
             type="button"
             disabled={disabled}
             aria-disabled={disabled || undefined}
+            title={entry.title}
             className={`${itemClass} ${disabled ? disabledClass : hoverClass} ${
               danger ? 'text-danger' : ''
             }`}

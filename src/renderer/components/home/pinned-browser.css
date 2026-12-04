@@ -23,11 +23,17 @@
  *    （--radius-modal 14px），左右同 mx-5，中间留呼吸间隙。
  */
 
-/* 头部浮岛（导航行 + 工具行）：圆角 / 描边与下方 `rounded-modal border` 列表卡同语言 */
+/*
+ * 头部浮岛（导航行 + 工具行）：2026-12-04 起与**标签栏合并成一张卡** ——
+ * 标签栏（.ptabs[data-view='browse']，pinned-tabs.css）出上半：mt-4 + 只上圆角 + 无底边；
+ * 这里出下半：mt-0 + 只下圆角。头卡自己的 1px 上边框自然成为标签区与导航区之间的
+ * 分隔线（用户要的"合并但保留区分"）。底色/描边 token 与标签栏同语言（--bg-canvas 80%
+ * + 白 10%），侧边描边上下对齐后视觉上是完整一张卡。
+ */
 .pinned-browser-head {
   background: color-mix(in srgb, var(--bg-canvas) 80%, transparent);
   border: 1px solid color-mix(in srgb, #ffffff 10%, transparent);
-  border-radius: var(--radius-modal);
+  border-radius: 0 0 var(--radius-modal) var(--radius-modal);
 }
 
 /* 底部快捷键提示小浮岛（低调胶囊）：描边降到 8%，比头部更收敛 */

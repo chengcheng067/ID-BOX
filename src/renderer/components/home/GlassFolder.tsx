@@ -87,6 +87,14 @@ import {
 } from '../../logic/wallpaperTone'
 // 底纹模式的罩层/tint 颜色计算（纯函数，单测见 tests/folderWallpaperScrim.test.ts）
 import { scrimToneForWallpaper, wallFrontTint } from '../../logic/folderWallpaperScrim'
+// 拖放落点声明（2026-12-02，docs/64 §2.2 R2/R3）：属性名常量 + 悬停高亮
+import {
+  DROP_BOARD_ATTR,
+  DROP_PIN_ATTR,
+  DROP_PIN_NAME_ATTR,
+  DROP_ZONE_ATTR
+} from '../../logic/dropRoute'
+import { onDropHoverEnter, onDropHoverLeave } from '../../logic/dropHover'
 
 /**
  * 背板轮廓：viewBox 0 0 340 272。
@@ -486,6 +494,22 @@ function ThumbSheet({ url, index }: { url: string | null; index: number }): Reac
  * @param props 见 {@link GlassFolderProps}
  * @returns 340×272 的玻璃文件夹（等比缩放到窗口）+ 3 张夹内缩略图卡 + 内部左下角名称
  */
+/**
+ * 槽位键 → 落点属性（2026-12-02 拖放路由）。
+ *
+ * 为什么不新增一组 props：`slotKey` 已经是 `kind:<key>` / `pin:<id>` 的**唯一**来源
+ * （拖动排序、底纹键都用它）。再引一份 id 就是"同一个事实两个来源"，迟早分叉。
+ * 解析失败给空串 / `'all'`：决策器见到空 pinId 会按 fail-closed **拒**，
+ * 而不是猜一个目录把文件放进去。
+ */
+function pinIdOfSlotKey(slotKey: string | undefined): string {
+  return slotKey !== undefined && slotKey.startsWith('pin:') ? slotKey.slice(4) : ''
+}
+
+function kindOfSlotKey(slotKey: string | undefined): string {
+  return slotKey !== undefined && slotKey.startsWith('kind:') ? slotKey.slice(5) : 'all'
+}
+
 export function GlassFolder({
   label,
   count,
@@ -866,6 +890,24 @@ export function GlassFolder({
       ref={rootRef}
       type="button"
       className="gf-root"
+      /* 拖放落点（2026-12-02）：大类卡 = R2（意图过滤器，**不是位置**），
+         钉选卡 = R3（位置 = 这个目录）。属性名一律走 `logic/dropRoute` 的常量 ——
+         手写字符串拼错不会报错，只会让这块区域静默失效（最难查的一类）。
+         `slotKey` 已经是 `kind:<key>` / `pin:<id>`，直接复用，不另造一套 id 来源。 */
+      {...(pinned
+        ? {
+            [DROP_ZONE_ATTR]: 'pin-card',
+            [DROP_PIN_ATTR]: pinIdOfSlotKey(slotKey),
+            [DROP_PIN_NAME_ATTR]: label
+          }
+        : {
+            [DROP_ZONE_ATTR]: 'kind-card',
+            [DROP_BOARD_ATTR]: kindOfSlotKey(slotKey)
+          })}
+      onDragEnter={onDropHoverEnter}
+      onDragOver={onDropHoverEnter}
+      onDragLeave={onDropHoverLeave}
+      onDrop={onDropHoverLeave}
       data-entered={entered ? 'true' : 'false'}
       data-open={opening ? 'true' : 'false'}
       data-closing={closing ? 'true' : 'false'}

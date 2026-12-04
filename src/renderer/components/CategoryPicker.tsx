@@ -332,7 +332,7 @@ export function CategoryPicker() {
   const deleteCustom = async (field: 'level1' | 'level2', name: string): Promise<void> => {
     const res = await removeCustomCategory(field, field === 'level2' ? level1 : null, name)
     if (!res.ok && res.used > 0) {
-      setNotice(`「${name}」已被 ${res.used} 个资产使用，无法删除`)
+      setNotice(`「${name}」已被 ${res.used} 个资产使用，无法删除`, 'error')
       return
     }
     if (field === 'level1' && level1 === name) {

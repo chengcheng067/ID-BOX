@@ -164,7 +164,9 @@ function MenuLeaf({ item, onClose }: { item: PinnedMenuItem; onClose: () => void
       role="menuitem"
       disabled={disabled}
       aria-disabled={disabled || undefined}
-      title={disabled ? '功能就绪中' : undefined}
+      // 禁用原因优先用条目自带的 title（2026-12-02：粘贴为空/读不到要说清原因），
+      // 没有才回落到历史文案「功能就绪中」
+      title={disabled ? (item.title ?? '功能就绪中') : undefined}
       className={`flex w-full items-center gap-2 rounded-md px-2.5 py-[7px] text-left text-[13px] transition ${
         disabled
           ? 'cursor-not-allowed opacity-40'

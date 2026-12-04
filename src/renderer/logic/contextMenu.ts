@@ -16,6 +16,8 @@ import { duplicatesOf } from './duplicates'
 import { activeFilterDimensions, type Filters } from './filters'
 import { effectiveMaterialSlots } from './materialBall'
 import { isDeletedAsset } from './trashView'
+// 「重新归类为…」的禁用判据（回收站条目不能改大类）与外层同一份纯逻辑
+import { reclassifyBlockedReason } from './reclassify'
 
 /* ────────────────────────────────────────────────────────────────────────────
  * 菜单项的数据结构
@@ -36,6 +38,12 @@ export type ContextMenuItem =
       icon?: string | readonly string[]
       danger?: boolean
       disabled?: boolean
+      /**
+       * 禁用原因（渲染成 `title`）。2026-12-02 起支持：新版菜单里有几项
+       * "不能用但必须说清为什么"（回收站里的资产不能改大类、请先还原），
+       * 只置灰不给原因 = 用户以为软件坏了。
+       */
+      title?: string
       onClick: () => void
     }
   | 'separator'
@@ -80,6 +88,11 @@ export const MENU_ICON = {
   file: [
     'M14 3.5H7A1.5 1.5 0 005.5 5v14A1.5 1.5 0 007 20.5h10a1.5 1.5 0 001.5-1.5V8z',
     'M13.8 3.5V8h4.5'
+  ],
+  /** 「重新归类为…」：两个互相调换的箭头 = "换到另一个大类" */
+  swap: [
+    'M4.5 8.5h11.5M12.5 5l3.5 3.5-3.5 3.5',
+    'M19.5 15.5H8M11.5 12L8 15.5l3.5 3.5'
   ],
   stack: ['M12 3.6l8 4.2-8 4.2-8-4.2z', 'M4 12.4l8 4.2 8-4.2', 'M4 16.6l8 4.2 8-4.2'],
   trash:
@@ -181,6 +194,12 @@ export interface AssetMenuActions {
   /** 「自定义渲染…」（应打开既有 CustomRenderDialog） */
   onCustomRender: () => void
   onAssignCategory: () => void
+  /**
+   * 「重新归类为…」（2026-12-02）：改的是**大类本身**（会跨板块搬目录），
+   * 与上面的「指派分类…」（只改大类内部的一级/二级）是两个入口，
+   * 菜单里必须**紧邻**摆放，用户才看得出它们是兄弟。
+   */
+  onReclassify: () => void
   /** 传 `true` = 收藏，`false` = 取消收藏（多选时按"还有没收藏的就全收藏"） */
   onToggleFavorite: (next: boolean) => void
   onCopyName: () => void
@@ -323,6 +342,24 @@ export function assetMenuItems(
 
   /* ⑤⑥ 分类 / 收藏 */
   items.push({ label: '指派分类…', icon: MENU_ICON.tag, onClick: actions.onAssignCategory })
+  /*
+   * ⑦ 「重新归类为…」（2026-12-02）：紧贴「指派分类…」下方、同一分组。
+   *
+   * 两者是兄弟、不是替代：`指派分类` 改大类**内部**的位置（一级/二级），
+   * `重新归类` 改**大类本身**（文件夹会搬到另一个板块）。分开放/隔一行，
+   * 用户就分不出这两个"归类"有什么区别了（PRD §5.3.6 的实现禁令）。
+   *
+   * 禁用只判"全部都不可用"：批量里混了回收站条目时仍要能点开 —— 确认层会把
+   * 不可用的那条计入"跳过"，剩下那些照样能改（PRD §5.3.8）。
+   */
+  const reclassifyBlocked = reclassifyBlockedReason(targets)
+  items.push({
+    label: '重新归类为…',
+    icon: MENU_ICON.swap,
+    disabled: reclassifyBlocked !== null,
+    ...(reclassifyBlocked !== null ? { title: reclassifyBlocked } : {}),
+    onClick: actions.onReclassify
+  })
   items.push({
     label: `${allFavorite ? '取消收藏' : '收藏'}${countSuffix(count)}`,
     icon: MENU_ICON.star,
@@ -381,6 +418,19 @@ export interface FileMenuActions {
   onReveal: () => void
   /** 设为资产封面 */
   onSetCover: () => void
+  /**
+   * 「重新归类为…」（2026-12-03 P1 补齐）：文件视图里右键的是**文件**，
+   * 但这个动作改的是**它所属的资产**（档位 = 大类，会跨板块搬整个目录）。
+   * 编排与弹窗都不在这里 —— 组件只调 `store.openReclassify([assetId])`。
+   */
+  onReclassify: () => void
+  /**
+   * 「重新归类」的禁用原因（`null` = 可用）。
+   *
+   * 由调用方用 `reclassifyBlockedReason([asset])` 算好传进来 —— **判据只有一份**，
+   * 回收站里的条目在两个入口都得是"请先还原"，不能在这里重写一遍条件。
+   */
+  reclassifyBlocked?: string | null
   onCopyName: () => void
   onCopyPath: () => void
 }
@@ -423,6 +473,20 @@ export function fileMenuItems(row: { readonly ext: string }, actions: FileMenuAc
     items.push({ label: '设为封面', icon: MENU_ICON.image, onClick: actions.onSetCover })
     items.push('separator')
   }
+  // 「重新归类为…」（2026-12-03 P1）：改的是**所属资产**的大类，与上面那些"对文件的操作"
+  // 分组摆放 —— 用户才看得出它动的是资产（会跨板块搬整个文件夹），不是这一个文件。
+  // 禁用原因由调用方按同一份 `reclassifyBlockedReason` 传入（回收站条目 = 请先还原）。
+  const blocked = actions.reclassifyBlocked ?? null
+  items.push({
+    label: '重新归类为…',
+    icon: MENU_ICON.swap,
+    disabled: blocked !== null,
+    // docs/65 §入口 的风险提示：行级入口容易被读成"只改这一个文件"，所以可用态也给
+    // 一句 title 说明它动的是**整个资产**（会跨板块搬目录）。
+    title: blocked ?? '改的是整个资产的大类（会跨板块搬目录）',
+    onClick: actions.onReclassify
+  })
+  items.push('separator')
   items.push({ label: '复制文件名', icon: MENU_ICON.file, onClick: actions.onCopyName })
   items.push({ label: '复制完整路径', icon: MENU_ICON.copy, onClick: actions.onCopyPath })
   return normalizeMenuItems(items)
@@ -551,6 +615,13 @@ export interface HomePinnedMenuActions {
    * 管理器里操作"的用户。
    */
   onOpen: () => void
+  /**
+   * 「在新标签页打开」（TODO-15 T04 · docs/67 §3.1）：应用内新开一个浏览此 pin 根层
+   * 的标签并激活（openTab 纯函数；10 上限由 `newTabBlocked` 置灰，不硬拦）。
+   */
+  onOpenInNewTab: () => void
+  /** 已达 `MAX_PINNED_TABS`：菜单项置灰 + title 说明（点击不动作） */
+  newTabBlocked: boolean
   onMoveLeft: () => void
   onMoveRight: () => void
   onSetWallpaper: () => void
@@ -563,9 +634,17 @@ export interface HomePinnedMenuActions {
   hasWallpaper: boolean
 }
 
-/** 钉选卡右键：在资源管理器中打开（兜底出口）/ 排序 / 底纹 / 移除。 */
+/** 钉选卡右键：在新标签页打开（应用内）/ 在资源管理器中打开（兜底出口）/ 排序 / 底纹 / 移除。 */
 export function homePinnedMenuItems(actions: HomePinnedMenuActions): ContextMenuItem[] {
   const items: ContextMenuItem[] = [
+    {
+      label: '在新标签页打开',
+      icon: MENU_ICON.plus,
+      disabled: actions.newTabBlocked,
+      // 置灰必须说清为什么（同「回收站里不能改大类」那条口径）：不解释 = 用户以为软件坏了
+      title: actions.newTabBlocked ? '最多 10 个标签，请先关掉一些' : undefined,
+      onClick: actions.onOpenInNewTab
+    },
     { label: '在资源管理器中打开', icon: MENU_ICON.external, onClick: actions.onOpen },
     'separator',
     {

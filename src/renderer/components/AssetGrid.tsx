@@ -28,6 +28,8 @@ import { ASSET_DRAG_MIME, dragIdsOf, serializeDragIds } from '../logic/dragAssig
 import { beginSystemDrag } from '../logic/dragOut'
 import { cacheDragCard, cachedDragCard, cancelDragCardPrewarm, dragCardKey, prewarmDragCard as prewarmDragCardBitmap, renderDragCard } from '../logic/dragCard'
 import { peekPreviewUrl } from '../logic/previewThumb'
+// 拖放落点声明（2026-12-02，docs/64 §2.2 R6）：只声明身份，不改本组件的 drop 语义
+import { DROP_FILTER_ATTR, DROP_ZONE_ATTR } from '../logic/dropRoute'
 import { isImageFileExt } from '../../shared/imageExts'
 import { DEFAULT_FILTERS, activeFilterDimensions, applyFilters } from '../logic/filters'
 import { isDeletedAsset, trashBadgeText } from '../logic/trashView'
@@ -1030,10 +1032,11 @@ function openFileRow(row: FileRow): void {
   window.modvault
     .openPath(row.absPath)
     .then((err) => {
-      if (err) useVault.getState().setNotice(`打开失败：${err}`)
+      // 双击没反应 = 操作没生效 → error（红叉）
+      if (err) useVault.getState().setNotice(`打开失败：${err}`, 'error')
     })
     .catch(() => {
-      useVault.getState().setNotice('打开失败：找不到可打开该文件的程序')
+      useVault.getState().setNotice('打开失败：找不到可打开该文件的程序', 'error')
     })
 }
 
@@ -3082,6 +3085,10 @@ export function AssetGrid({
   const grid = (
     <div
       ref={gridRef}
+      /* R6 落点：库内分类视图（2026-12-02 拖放路由）。**只声明落点身份，不改任何
+         drop 语义** —— 拖进来的外部文件仍走导入（位置由类型决定），这里只是让全局
+         分派器知道"用户现在看着哪个分类"，将来用于"导入后自动切到正确分类"。 */
+      {...{ [DROP_ZONE_ATTR]: 'library-grid', [DROP_FILTER_ATTR]: String(filters.kind) }}
       onScroll={(e) => {
         scrollMemo.current.grid = e.currentTarget.scrollTop
         gridViewport.onScroll()
