@@ -187,18 +187,9 @@ export function Toolbar({
           className="h-[22px] w-[22px] shrink-0 rounded-logo object-contain"
         />
         <span className="min-w-0 truncate text-[15px] font-semibold text-primary">ID BOX</span>
-        {/* 测试版标识（用户 2026-10-22：「在咱们的 Logo 旁边这个框的位置加一个紫色的
-            Preview 字样，表示我们现在还是测试版」）。
-            刻意做成「tint 底 + 紫字」而不是实心紫块：它是状态说明，不是操作按钮，
-            实心块会和右侧的蓝色主按钮抢视觉。10px + `leading-none` 保证与 15px 标题
-            在**光学上**居中对齐（大写字高比行盒小，靠 `translate-y` 微调 0.5px 太脆，
-            这里用 `self-center` + 等行高即可）。 */}
-        <span
-          className="shrink-0 self-center rounded-chip bg-preview-tint px-1.5 py-[2px] text-[10px] font-semibold leading-none tracking-[0.02em] text-preview"
-          title="当前是测试版（Preview），功能与界面仍在迭代"
-        >
-          Preview
-        </span>
+        {/* Preview 测试版标识已于 v1.4 移除（用户 2026-12-16：「去掉左上角 preview 的标识」）。
+            ⚠️ 别照着旧截图加回来：`--preview` / `--preview-tint` 两个 token 仍留在
+            `styles.css`，因为「关于」页的版本行还在用它们（那里是版本号说明，不是状态胶囊）。 */}
       </div>
 
       {/* 变形搜索框（v0.10.x）：左边缘 = 侧栏宽度 + 中栏头左内边距（236），
