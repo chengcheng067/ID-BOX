@@ -103,3 +103,32 @@ export function beginSystemDrag(
   // ④ 交给主进程：全场唯一的一次原生拖拽
   startDrag(abs, thumbName)
 }
+
+/**
+ * 钉选条目拖出专用：与 `beginSystemDrag` 同一套时序（preventDefault 第一步 →
+ * setData → markInternalDragOut → 交给主进程），差别只在主进程通道：
+ * 钉选目录不在库根内，`drag:start` 的 isWithinRoot(libraryDir) 守卫必拒，
+ * 所以走 `drag:startPin`（主进程按 pinId 白名单自己解析绝对路径）。
+ *
+ * @param ev        触发拖拽的事件（React 的 `onDragStart` 事件对象）
+ * @param label     `text/plain` 兜底文案（条目名）
+ * @param payload   钉选标识（主进程据此解析绝对路径）
+ * @param startDrag 真正的主进程调用（生产传 `(payload, cardPng) => window.modvault.dragStartPin(payload, cardPng)`）
+ */
+export function beginSystemDragPin(
+  ev: SystemDragEventLike,
+  label: string,
+  payload: { pinId: string; dirRel: string; name: string },
+  startDrag: (payload: { pinId: string; dirRel: string; name: string }, cardPng: Uint8Array | null) => void
+): void {
+  // ① 先取消渲染进程自己的 HTML5 拖拽（否则主进程的 startDrag 会和它重入 → 原生崩溃）
+  ev.preventDefault()
+  // ② setData 是 Chromium 认定「这是一次合法拖拽」的必要条件；内容无人消费，只作兜底
+  ev.dataTransfer.setData('text/plain', label)
+  ev.dataTransfer.effectAllowed = 'copy'
+  // ③ 打时间窗标记：OLE 拖拽回到窗口上方时，全窗 dragenter/dragover 的 types 只是
+  //    ['Files']，靠这个标记才能不上「松手即导入」遮罩
+  markInternalDragOut()
+  // ④ 交给主进程：全场唯一的一次原生拖拽（v1.4 不预热拖拽卡片位图）
+  startDrag(payload, null)
+}

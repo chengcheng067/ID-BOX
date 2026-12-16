@@ -1184,3 +1184,30 @@
     animation-delay: 0ms !important;
   }
 }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ * 钉选浏览器 · 内拖排序的插入线（docs/69 §6 T03）
+ * 只在 reorder 意图时出现；用 box-shadow: inset 而不是 border-top（后者改变行高导致列表抖动）
+ * ───────────────────────────────────────────────────────────────────────────── */
+[data-reorder-before='1'] {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+[data-reorder-after='1'] {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+/* 拖出抓手的六点 grip hover 显形（U1 裁定）：过渡用 opacity，不影响布局 */
+.group\/grip .group-hover\/grip\:opacity-100 {
+  transition: opacity 180ms ease;
+}
+
+/* 尊重系统的「减弱动态效果」：插入线 / 抓手无动画 */
+@media (prefers-reduced-motion: reduce) {
+  [data-reorder-before],
+  [data-reorder-after] {
+    transition: none;
+  }
+  .group\/grip span {
+    transition: none;
+  }
+}

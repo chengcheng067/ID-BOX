@@ -704,6 +704,9 @@ export default function App() {
   useEffect(() => {
     let depth = 0
     const isAssignDrag = (e: DragEvent): boolean => hasAssetDragPayload(e.dataTransfer?.types)
+    /** 钉选条目内拖的标识（与 entryDragProps 的 setData 格式对应，docs/69 §1.5 风险①） */
+    const isInternalEntryDrag = (e: DragEvent): boolean =>
+      Array.from(e.dataTransfer?.types ?? []).includes('application/x-idbox-internal')
 
     /**
      * 拖拽经过：算出"现在悬在哪个落点"→ 更新遮罩。
@@ -743,7 +746,8 @@ export default function App() {
 
     const onEnter = (e: DragEvent) => {
       e.preventDefault()
-      if (isAssignDrag(e) || isInternalDragOut()) return
+      // docs/69 §1.5 风险①：钉选条目内拖不触发全窗导入遮罩
+      if (isAssignDrag(e) || isInternalDragOut() || isInternalEntryDrag(e)) return
       // T05：depth 0→1 = 本次外部拖入的首帧，锚定起点视图 + 置活动标志
       if (depth === 0) {
         dragViewAnchorRef.current = viewAnchorOf(pinnedTabsRef.current)
@@ -755,14 +759,14 @@ export default function App() {
     }
     const onOver = (e: DragEvent) => {
       // 归类拖拽由左栏节点自己接管；其余拖拽都要 preventDefault，drop 才会来
-      if (isAssignDrag(e)) return
+      if (isAssignDrag(e) || isInternalEntryDrag(e)) return
       e.preventDefault()
       if (isInternalDragOut()) return
       syncHover(e)
     }
     const onLeave = (e: DragEvent) => {
       e.preventDefault()
-      if (isAssignDrag(e) || isInternalDragOut()) return
+      if (isAssignDrag(e) || isInternalDragOut() || isInternalEntryDrag(e)) return
       depth--
       if (depth <= 0) {
         depth = 0
@@ -776,6 +780,8 @@ export default function App() {
     const onDrop = (e: DragEvent) => {
       // ① 归类拖拽：左栏 onDrop 已处理（并 stopPropagation），这里绝不能再当导入
       if (isAssignDrag(e)) return
+      // docs/69 §1.5 风险①：钉选条目内拖 → 条目自己的 onDrop 已处理 + stopPropagation
+      if (isInternalEntryDrag(e)) return
       // ② 收尾：preventDefault（落点内才有后续）+ 复位遮罩 + 清内部拖出的时间窗
       //    + 取出并清空拖拽锚点 / 活动标志（T05 §4.3 ②：无论后续丢不丢，先复位）
       e.preventDefault()

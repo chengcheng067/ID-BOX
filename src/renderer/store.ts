@@ -6472,9 +6472,15 @@ export const useVault = create<VaultState>((set, get) => ({
     const nextPrefs: typeof prefs = { ...prefs }
     const hadPrefs = Object.prototype.hasOwnProperty.call(prefs, id)
     if (hadPrefs) delete nextPrefs[id]
+    // docs/69 §2.5：移除钉选时清掉它的全部顺序（pinnedEntryOrder[pinId]）
+    const entryOrder = get().settings?.pinnedEntryOrder ?? {}
+    const nextEntryOrder: typeof entryOrder = { ...entryOrder }
+    const hadEntryOrder = Object.prototype.hasOwnProperty.call(entryOrder, id)
+    if (hadEntryOrder) delete nextEntryOrder[id]
     await get().saveSettings({
       homePinnedFolders: removePinnedFolderById(current, id),
-      ...(hadPrefs ? { pinnedViewPrefs: nextPrefs } : {})
+      ...(hadPrefs ? { pinnedViewPrefs: nextPrefs } : {}),
+      ...(hadEntryOrder ? { pinnedEntryOrder: nextEntryOrder } : {})
     })
   },
 

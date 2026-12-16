@@ -331,3 +331,22 @@ export const Icon3dsMax = (p: P) => (
     <rect x="3.5" y="8.5" width="12" height="12" rx="1.8" />
   </Base>
 )
+
+/**
+ * 拖出抓手的六点 grip（2 列 × 3 行小圆点，docs/69 §3.3）。
+ *
+ * 与既有 `MENU_ICON_INFO` 同风格（线性、currentColor、24×24 网格）。
+ * 六点用实心小圆（fill=currentColor），与线性图标形成视觉层次——
+ * grip 是"可拖"的功能暗示，不是装饰。
+ */
+export const IconGripDots = (p: P) => (
+  <Base {...p}>
+    {/* 2 列 × 3 行，点半径 1.5，圆心间距 5 */}
+    <circle cx="9" cy="7" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="7" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="9" cy="12" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="12" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="9" cy="17" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="15" cy="17" r="1.5" fill="currentColor" stroke="none" />
+  </Base>
+)

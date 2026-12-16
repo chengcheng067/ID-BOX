@@ -81,6 +81,9 @@ import {
   DROP_ZONE_ATTR
 } from '../../logic/dropRoute'
 import { onDropHoverEnter, onDropHoverLeave } from '../../logic/dropHover'
+import { beginSystemDragPin } from '../../logic/dragOut'
+import { decideInternalDrop, applyReorder, type InternalDragSource } from '../../logic/internalDrop'
+import { patchPinnedEntryOrder, getPinnedEntryOrder, dropEntriesFromOrder } from '../../logic/pinnedEntryOrder'
 // 系统剪贴板（2026-12-02，docs/25 TODO-16）：读缓存 + 结果文案 + 批次 id
 import {
   clipboardSnapshotSync,
@@ -104,6 +107,7 @@ import {
   type PinnedGridSize
 } from '../../../shared/pinnedViewPrefs'
 import { IconFolder, IconList, IconGrid, IconRefresh, IconPlus, IconTrash } from '../../icons'
+import { IconGripDots } from '../../icons'
 import { PinnedBrowserMenu } from './PinnedBrowserMenu'
 import { BottomStackItem } from '../BottomStack'
 import { PinnedQuickLook } from './PinnedQuickLook'
@@ -394,7 +398,24 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
     [pinnedPrefsMap, pinId]
   )
   const patchPrefs = patchPinnedViewPrefs
-  const sortedEntries = useMemo(() => sortPinnedEntries(entries, prefs), [entries, prefs])
+
+  /* ── customOrder 接线（docs/69 §2.4）：只在 sortKey === 'custom' 时读 ────
+   *
+   * ⚠️ 硬约束③：`customOrder` 依赖不能无条件放进 useMemo 依赖数组，否则每次拖拽
+   * （patchPinnedEntryOrder 乐观更新 → settings 变）都重排所有条目。只有 sortKey 是
+   * 'custom' 时才把 customOrder 作为第三参传入。
+   */
+  const orderMap = useVault((s) => s.settings?.pinnedEntryOrder)
+  const customOrder = useMemo(
+    () => (prefs.sortKey === 'custom' ? getPinnedEntryOrder(orderMap, pinId, relPath) : undefined),
+    // 只在 sortKey 为 custom 时读 orderMap，否则依赖 orderMap 会造成不必要的重算
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [prefs.sortKey, orderMap, pinId, relPath]
+  )
+  const sortedEntries = useMemo(
+    () => sortPinnedEntries(entries, prefs, customOrder),
+    [entries, prefs, customOrder]
+  )
   const sortedNames = useMemo(() => sortedEntries.map((e) => e.name), [sortedEntries])
 
   /* ── 列表视图 · 名称列宽（2026-12-01 用户需求：列宽可拖 + 记住 + 双击复位）─────
@@ -1118,6 +1139,113 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
     [sortedEntries]
   )
 
+  /* ── 内拖状态（docs/69 §1.2，T03）───────────────────────────────────────── */
+  /** 内拖源（dragstart 时记下；dragend 清 null） */
+  const internalDragRef = useRef<InternalDragSource | null>(null)
+  /** 当前 reorder 插入线指示（条目名 → 位置）；null = 无插入线 */
+  const [reorderIndicator, setReorderIndicator] = useState<{ name: string; pos: 'before' | 'after' } | null>(null)
+
+  /** isDirMap：条目名 → 是否目录（decideInternalDrop / applyReorder 的分组表） */
+  const isDirMap = useMemo(() => {
+    const m = new Map<string, boolean>()
+    for (const e of entries) m.set(e.name, e.isDir)
+    return m
+  }, [entries])
+
+  /** 获取当前条目在渲染顺序中的下一个名字（decideInternalDrop 的 insertAfterName） */
+  const nextNameOf = useCallback((name: string): string | null => {
+    const idx = sortedNames.indexOf(name)
+    if (idx < 0 || idx >= sortedNames.length - 1) return null
+    return sortedNames[idx + 1]!
+  }, [sortedNames])
+
+  /** 清除 reorder 插入线指示 */
+  const clearReorderIndicator = useCallback((): void => {
+    setReorderIndicator(null)
+  }, [])
+
+  /** 显示 reorder 插入线指示 */
+  const showReorderIndicator = useCallback((e: React.DragEvent, entryName: string): void => {
+    const src = internalDragRef.current
+    if (!src) return
+    // 只在 reorder 意图时显示
+    const el = e.currentTarget as HTMLElement
+    const rect = el.getBoundingClientRect()
+    const zone = e.clientY < rect.top + rect.height / 2 ? 'top' : 'bottom'
+    const intent = decideInternalDrop({
+      overEntryName: entryName,
+      overEntryIsDir: isDirMap.get(entryName) === true,
+      source: src,
+      pointerZone: zone,
+      insertAfterName: nextNameOf(entryName),
+      ctx: { isDir: isDirMap }
+    })
+    if (intent.kind === 'reorder') {
+      setReorderIndicator({ name: entryName, pos: zone === 'top' ? 'before' : 'after' })
+    } else {
+      setReorderIndicator(null)
+    }
+  }, [isDirMap, nextNameOf])
+
+  /** 移入子文件夹（拖到目录条目上） */
+  const moveIntoDir = useCallback(async (targetName: string, names: readonly string[]): Promise<void> => {
+    const res = await window.modvault.moveEntriesInPin({
+      pinId,
+      fromDirRel: relPath,
+      toEntryName: targetName,
+      names: [...names]
+    })
+    if (res.ok) {
+      refresh()
+      // 顺序表里摘掉移走的条目
+      dropEntriesFromOrder(pinId, relPath, names)
+      setNotice(`已移入「${targetName}」${res.placed.length} 项`)
+    } else {
+      setNotice(res.error)
+    }
+  }, [pinId, relPath, refresh, setNotice])
+
+  /** 应用 reorder 意图（拖到条目间） */
+  const applyReorderIntent = useCallback((insertBeforeName: string | null, names: readonly string[]): void => {
+    const next = applyReorder(sortedNames, names, insertBeforeName, { isDir: isDirMap })
+    // 硬约束④：顺序与当前相同时跳过写盘
+    const current = sortedNames
+    const unchanged = next.length === current.length && next.every((n, i) => n === current[i])
+    if (unchanged) return
+    patchPinnedEntryOrder(pinId, relPath, next)
+    // 乐观更新：立即切到 custom 排序以显示新顺序
+    if (prefs.sortKey !== 'custom') {
+      patchPrefs(pinId, { sortKey: 'custom' })
+    }
+  }, [sortedNames, isDirMap, pinId, relPath, prefs.sortKey, patchPrefs])
+
+  /** 条目本体内拖的 drag props（列表行 + 图标格子两处都要挂） */
+  const entryDragProps = useCallback((entry: FsEntry) => ({
+    draggable: true,
+    onDragStart: (e: React.DragEvent): void => {
+      // 多选语义（用户拍板 1b）：拖选中项 → 整个选中集；拖未选中项 → 先重选为单项
+      const names = selected.has(entry.name)
+        ? sortedEntries.filter((x) => selected.has(x.name)).map((x) => x.name)
+        : [entry.name]
+      if (!selected.has(entry.name)) setSelected(new Set([entry.name]))
+      internalDragRef.current = { names, dirRel: relPath }
+      // ⚠️ 绝不调 beginSystemDrag、绝不 preventDefault —— 这里要的就是保留 HTML5 会话
+      e.dataTransfer.setData('application/x-idbox-internal', JSON.stringify({ pinId, names }))
+      e.dataTransfer.effectAllowed = 'move'
+    },
+    onDragEnd: (): void => {
+      internalDragRef.current = null
+      clearReorderIndicator()
+    }
+  }), [selected, sortedEntries, relPath, pinId, clearReorderIndicator])
+
+  /** 内拖落点属性（与 entryDropAttrs 并存，职责不同） */
+  const entryDropInternalAttrs = useCallback((entry: FsEntry): Record<string, string> => ({
+    'data-internal-drop': '1',
+    'data-internal-name': entry.name,
+    'data-internal-isdir': entry.isDir ? '1' : '0'
+  }), [])
+
   /* ── 全局键盘（空格 Quick Look / Backspace / Alt+←→ / Ctrl+A / F2）────── */
   /**
    * 剪贴板动作的稳定引用（2026-12-02）。
@@ -1671,16 +1799,29 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
       checked: prefs.sortKey === key,
       onClick: () => patchPrefs(pinId, { sortKey: key })
     }))
+    // docs/69 §4.1：「自定义」档（在「类型」之后、升降序之前）
+    items.push(
+      {
+        label: '自定义',
+        checked: prefs.sortKey === 'custom',
+        onClick: () => patchPrefs(pinId, { sortKey: 'custom' })
+      }
+    )
     items.push(
       'separator',
       {
         label: '升序',
         checked: prefs.sortDir === 'asc',
+        // docs/69 §4.2：「自定义」档下升降序置灰
+        disabled: prefs.sortKey === 'custom',
+        title: prefs.sortKey === 'custom' ? '自定义顺序无升降序' : undefined,
         onClick: () => patchPrefs(pinId, { sortDir: 'asc' })
       },
       {
         label: '降序',
         checked: prefs.sortDir === 'desc',
+        disabled: prefs.sortKey === 'custom',
+        title: prefs.sortKey === 'custom' ? '自定义顺序无升降序' : undefined,
         onClick: () => patchPrefs(pinId, { sortDir: 'desc' })
       }
     )
@@ -2075,16 +2216,42 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
               </div>
               {sortedEntries.map((entry) => {
                 const isSelected = selected.has(entry.name)
+                const showBefore = reorderIndicator?.name === entry.name && reorderIndicator.pos === 'before'
+                const showAfter = reorderIndicator?.name === entry.name && reorderIndicator.pos === 'after'
                 return (
                   <div
                     key={`${entry.isDir ? 'd' : 'f'}-${entry.name}`}
                     data-pin-entry="1"
                     data-name={entry.name}
                     {...entryDropAttrs(entry)}
-                    onDragEnter={onDropHoverEnter}
-                    onDragOver={onDropHoverEnter}
+                    {...entryDropInternalAttrs(entry)}
+                    {...entryDragProps(entry)}
+                    onDragEnter={(e) => { onDropHoverEnter(e); showReorderIndicator(e, entry.name) }}
+                    onDragOver={(e) => { onDropHoverEnter(e); showReorderIndicator(e, entry.name) }}
                     onDragLeave={onDropHoverLeave}
-                    onDrop={onDropHoverLeave}
+                    onDrop={(e) => {
+                      onDropHoverLeave(e)
+                      const src = internalDragRef.current
+                      if (!src) return
+                      e.stopPropagation()
+                      const el = e.currentTarget as HTMLElement
+                      const rect = el.getBoundingClientRect()
+                      const zone = e.clientY < rect.top + rect.height / 2 ? 'top' : 'bottom'
+                      const intent = decideInternalDrop({
+                        overEntryName: entry.name,
+                        overEntryIsDir: entry.isDir,
+                        source: src,
+                        pointerZone: zone,
+                        insertAfterName: nextNameOf(entry.name),
+                        ctx: { isDir: isDirMap }
+                      })
+                      if (intent.kind === 'into-dir') {
+                        void moveIntoDir(intent.targetName, src.names)
+                      } else if (intent.kind === 'reorder') {
+                        applyReorderIntent(intent.insertBeforeName, src.names)
+                      }
+                      clearReorderIndicator()
+                    }}
                     role="button"
                     tabIndex={0}
                     onClick={(e) => clickEntry(entry, e)}
@@ -2101,22 +2268,31 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
                         ? `${entry.name}\n双击进入文件夹`
                         : `${entry.name}\n双击用系统默认程序打开`
                     }
+                    data-reorder-before={showBefore ? '1' : undefined}
+                    data-reorder-after={showAfter ? '1' : undefined}
                     className={`flex cursor-pointer items-center gap-2.5 border-b border-line/60 px-3 py-2 transition last:border-0 ${
                       isSelected ? 'bg-accent-tint' : 'hover:bg-elevated/40'
                     }`}
                   >
-                    {/* 首列：目录 = 文件夹图标；文件 = 缩略图（28px 方块，行高内）。
-                        请求中显示类型图标占位（不闪空白）；失败/不支持 → 类型兜底 */}
+                    {/* 首列：拖出抓手（28px 方块，hover 显形六点 grip）+ 内拖本体 */}
                     <span
-                      className={`flex h-7 w-7 shrink-0 items-center justify-center ${
-                        entry.isDir ? 'text-accent' : 'text-tertiary'
-                      }`}
+                      className="group/grip relative flex h-7 w-7 shrink-0 items-center justify-center"
+                      draggable
+                      onDragStart={(e) => beginSystemDragPin(
+                        e, entry.name, { pinId, dirRel: relPath, name: entry.name },
+                        (payload, cardPng) => window.modvault.dragStartPin(payload, cardPng)
+                      )}
+                      title="拖到 SketchUp / 资源管理器等外部程序"
                     >
                       {entry.isDir ? (
                         <IconFolder width={16} height={16} />
                       ) : (
                         <PinnedThumbVisual pinId={pinId} dirRel={relPath} entry={entry} iconSize={16} />
                       )}
+                      {/* hover 才显形的六点 grip（U1 裁定） */}
+                      <span className="pointer-events-none absolute -left-1 top-1/2 -translate-y-1/2 text-tertiary opacity-0 transition-opacity duration-[180ms] group-hover/grip:opacity-100">
+                        <IconGripDots width={8} height={14} />
+                      </span>
                     </span>
                     <span
                       className="min-w-0"
@@ -2206,16 +2382,40 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
             <div className={`grid min-h-full ${gridMetrics.cols} content-start p-4`}>
               {sortedEntries.map((entry) => {
                 const isSelected = selected.has(entry.name)
+                const showBefore = reorderIndicator?.name === entry.name && reorderIndicator.pos === 'before'
+                const showAfter = reorderIndicator?.name === entry.name && reorderIndicator.pos === 'after'
                 return (
                   <div
                     key={`${entry.isDir ? 'd' : 'f'}-${entry.name}`}
                     data-pin-entry="1"
                     data-name={entry.name}
                     {...entryDropAttrs(entry)}
-                    onDragEnter={onDropHoverEnter}
-                    onDragOver={onDropHoverEnter}
+                    {...entryDropInternalAttrs(entry)}
+                    {...entryDragProps(entry)}
+                    onDragEnter={(e) => { onDropHoverEnter(e); showReorderIndicator(e, entry.name) }}
+                    onDragOver={(e) => { onDropHoverEnter(e); showReorderIndicator(e, entry.name) }}
                     onDragLeave={onDropHoverLeave}
-                    onDrop={onDropHoverLeave}
+                    onDrop={(e) => {
+                      onDropHoverLeave(e)
+                      const src = internalDragRef.current
+                      if (!src) return
+                      e.stopPropagation()
+                      // 图标视图恒传 'center'（设计 §1.5 风险⑦：格子网格没有条目之间的明确空隙）
+                      const intent = decideInternalDrop({
+                        overEntryName: entry.name,
+                        overEntryIsDir: entry.isDir,
+                        source: src,
+                        pointerZone: 'center',
+                        insertAfterName: nextNameOf(entry.name),
+                        ctx: { isDir: isDirMap }
+                      })
+                      if (intent.kind === 'into-dir') {
+                        void moveIntoDir(intent.targetName, src.names)
+                      } else if (intent.kind === 'reorder') {
+                        applyReorderIntent(intent.insertBeforeName, src.names)
+                      }
+                      clearReorderIndicator()
+                    }}
                     role="button"
                     tabIndex={0}
                     onClick={(e) => clickEntry(entry, e)}
@@ -2228,14 +2428,23 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
                     }}
                     onContextMenu={(e) => openEntryMenu(entry, e)}
                     title={entry.name}
+                    data-reorder-before={showBefore ? '1' : undefined}
+                    data-reorder-after={showAfter ? '1' : undefined}
                     className={`flex cursor-pointer flex-col items-center gap-2 rounded-lg px-2 py-3 transition ${
                       isSelected ? 'bg-accent-tint' : 'hover:bg-elevated/40'
                     }`}
                   >
+                    {/* 拖出抓手（图标视图磁贴）：与本体是不同 DOM 元素，各自 draggable */}
                     <span
-                      className={`flex ${gridMetrics.tile} items-center justify-center overflow-hidden rounded-lg ${
+                      className={`group/grip relative flex ${gridMetrics.tile} items-center justify-center overflow-hidden rounded-lg ${
                         entry.isDir ? 'bg-accent-tint text-accent' : 'border border-line bg-surface text-secondary'
                       }`}
+                      draggable
+                      onDragStart={(e) => beginSystemDragPin(
+                        e, entry.name, { pinId, dirRel: relPath, name: entry.name },
+                        (payload, cardPng) => window.modvault.dragStartPin(payload, cardPng)
+                      )}
+                      title="拖到 SketchUp / 资源管理器等外部程序"
                     >
                       {/* 文件 = 缩略图撑满磁贴（object-contain，圆角由容器裁切）；
                           请求中/失败/不支持 → 类型图标或品牌大字卡兜底 */}
@@ -2249,6 +2458,10 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
                           iconSize={gridMetrics.icon}
                         />
                       )}
+                      {/* hover 才显形的六点 grip（U1 裁定） */}
+                      <span className="pointer-events-none absolute -left-1 top-1/2 -translate-y-1/2 text-tertiary opacity-0 transition-opacity duration-[180ms] group-hover/grip:opacity-100">
+                        <IconGripDots width={8} height={14} />
+                      </span>
                     </span>
                     {/* 名字区：**固定预留两行高度**（`min-h-[30px]` = 2 × 15px 行高），
                         一行名字时下方留白 → 整排卡片底边对齐；最多两行，超出才省略
