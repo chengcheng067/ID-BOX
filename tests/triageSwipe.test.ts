@@ -416,9 +416,13 @@ describe('C7. styles.css 的 keyframes 与时长契约', () => {
   })
 
   it('有 prefers-reduced-motion 兜底块，且把三档都压成 fade', () => {
-    const at = CSS.lastIndexOf('@media (prefers-reduced-motion: reduce)')
-    const block = CSS.slice(at)
-    expect(block).toContain('triage-swipe-out-smooth')
+    // ⚠️ 不能用 `CSS.lastIndexOf(...)` 取"最后一个兜底块"：`styles.css` 是**按功能段
+    // 追加**的，后面每加一个带动效的功能（HDR 进度条、授权门禁卡片…）都会多一个
+    // `@media (prefers-reduced-motion: reduce)` 块，`lastIndexOf` 就会切到别人的块上。
+    // 改成取**含 `.triage-swipe-out-smooth` 的那一个** —— 这才是本测试要守卫的块。
+    const blocks = CSS_BARE.match(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\n\}/g) ?? []
+    const block = blocks.find((b) => b.includes('.triage-swipe-out-smooth'))
+    expect(block, 'styles.css 里找不到 triage 的 reduced-motion 兜底块').toBeTruthy()
     expect(block).toContain('triage-swipe-fade-out')
     expect(block).toContain('transform: none')
   })
