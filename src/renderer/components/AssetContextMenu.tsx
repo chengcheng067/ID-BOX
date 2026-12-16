@@ -9,6 +9,7 @@ import { DEFAULT_UNDO_GRACE_MS } from '../../shared/undoGrace'
 import { ContextMenu } from './ContextMenu'
 import { CoverPicker } from './CoverPicker'
 import { CustomRenderDialog } from './CustomRenderDialog'
+import { AssetPropsDialog } from './AssetPropsDialog'
 
 /**
  * 资产卡片右键菜单。
@@ -59,14 +60,18 @@ export function AssetContextMenu({
   const undoGraceMs = useVault((s) => s.settings?.undoGraceMs ?? DEFAULT_UNDO_GRACE_MS)
 
   /**
-   * 菜单打开期间要接管的两个既有弹窗：`null` = 都关着（显示菜单本身）。
+   * 菜单打开期间要接管的三个既有弹窗：`null` = 都关着（显示菜单本身）。
    *
    * 为什么弹窗挂在**这里**而不是 `AssetGrid`：`AssetContextMenu` 的 props 被锁定为
    * `{x,y,ids,onClose}`（调用点不能改），没有通道把"点了更换封面"这件事传回网格。
-   * 这里直接渲染 `<CoverPicker>` / `<CustomRenderDialog>` —— 就是详情面板用的那两个
-   * 组件（同样的 props），没有任何新弹窗。
+   * 这里直接渲染 `<CoverPicker>` / `<CustomRenderDialog>` / `<AssetPropsDialog>` ——
+   * 就是详情面板用的那些组件（同样的 props），没有任何新弹窗。
+   *
+   * 2026-12-03（docs/69 §4.4）新增 `'props'`：属性弹窗同样走这条接管路径 ——
+   * 菜单点完后 `ContextMenu` 会调 `onClose()`，若不接管，刚 `setDialog` 的弹窗
+   * 会跟着菜单一起被卸载（连一帧都看不到）。
    */
-  const [dialog, setDialog] = useState<'cover' | 'render' | null>(null)
+  const [dialog, setDialog] = useState<'cover' | 'render' | 'props' | null>(null)
   /**
    * 「刚点了弹窗项」的同步标记。
    *
@@ -76,7 +81,7 @@ export function AssetContextMenu({
    * 只清标记、不上报 —— 菜单改由 `dialog` 分支接管渲染。
    */
   const openingDialog = useRef(false)
-  const openDialog = (kind: 'cover' | 'render'): void => {
+  const openDialog = (kind: 'cover' | 'render' | 'props'): void => {
     openingDialog.current = true
     setDialog(kind)
   }
@@ -115,6 +120,32 @@ export function AssetContextMenu({
         onClose={() => {
           setDialog(null)
           onClose()
+        }}
+      />
+    )
+  }
+  /**
+   * 「属性」（2026-12-03，docs/69 §4.4）：**零新 IPC**，字段全部来自 Dexie 里这条
+   * `Asset` 记录。多选时菜单项已置灰，这里的 `single &&` 是第二道守卫
+   * （`ContextMenu` 的 disabled 拦住 click，但防有人改成 aria-disabled）。
+   */
+  if (single && dialog === 'props') {
+    return (
+      <AssetPropsDialog
+        mode="asset"
+        asset={single}
+        onClose={() => {
+          setDialog(null)
+          onClose()
+        }}
+        onCopyPath={(text) => {
+          void navigator.clipboard
+            .writeText(text)
+            .then(() => setNotice('已复制文件夹路径'))
+            .catch(() => setNotice('复制失败：系统剪贴板不可用', 'error'))
+        }}
+        onReveal={(target) => {
+          void window.modvault.reveal(target)
         }}
       />
     )
@@ -167,6 +198,8 @@ export function AssetContextMenu({
         )
         .catch(() => setNotice('复制失败：系统剪贴板不可用', 'error'))
     },
+    // 「属性」（2026-12-03）：弹窗接管，与「更换封面…」同一条路径
+    onProps: () => openDialog('props'),
     onKeepThis: () => {
       if (!single || dupCopies.length === 0) return
       // 复用详情面板那条既有链路（二次确认 → 撤销期 → trashPaths），不自己写 trash。

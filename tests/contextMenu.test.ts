@@ -100,6 +100,8 @@ function assetActions(): AssetMenuActions & { hits: string[]; favoriteNext: bool
     },
     onCopyName: () => hits.push('copyName'),
     onCopyFolderPath: () => hits.push('copyFolderPath'),
+    // 2026-12-03（docs/69 §4.4）：「属性」弹窗（库元数据，零新 IPC）
+    onProps: () => hits.push('props'),
     onKeepThis: () => hits.push('keepThis'),
     onDelete: () => hits.push('delete')
   }
@@ -290,6 +292,7 @@ describe('assetMenuItems —— 整体顺序 / 末尾危险项', () => {
       '收藏',
       '复制资产名',
       '复制文件夹路径',
+      '属性',
       '打开文件位置',
       '保留这份，其余移入回收站',
       '删除…'
@@ -310,6 +313,7 @@ describe('assetMenuItems —— 整体顺序 / 末尾危险项', () => {
       '收藏',
       '复制资产名',
       '复制文件夹路径',
+      '属性',
       '打开文件位置',
       '删除…'
     ])
@@ -376,7 +380,9 @@ const fileActions = (): FileMenuActions & { hits: string[] } => {
     // 2026-12-03：文件视图也有「重新归类为…」（改的是所属资产的大类）
     onReclassify: () => hits.push('reclassify'),
     onCopyName: () => hits.push('copyName'),
-    onCopyPath: () => hits.push('copyPath')
+    onCopyPath: () => hits.push('copyPath'),
+    // 2026-12-03（docs/69 §4.4）：文件行的「属性」（AssetFile 子集，同一个弹窗组件）
+    onProps: () => hits.push('props')
   }
 }
 
@@ -401,7 +407,7 @@ describe('fileMenuItems —— 图片才有「设为封面」', () => {
 })
 
 describe('fileMenuItems —— 文案与顺序', () => {
-  it('图片行：打开 / 显示 / 设为封面 / 重新归类 / 复制文件名 / 复制完整路径', () => {
+  it('图片行：打开 / 显示 / 设为封面 / 重新归类 / 复制文件名 / 复制完整路径 / 属性', () => {
     const items = fileMenuItems({ ext: 'jpg' }, fileActions())
     expect(labelsOf(items)).toEqual([
       '用默认程序打开',
@@ -409,7 +415,8 @@ describe('fileMenuItems —— 文案与顺序', () => {
       '设为封面',
       '重新归类为…',
       '复制文件名',
-      '复制完整路径'
+      '复制完整路径',
+      '属性'
     ])
     expectCleanSeparators(items)
   })
@@ -421,7 +428,8 @@ describe('fileMenuItems —— 文案与顺序', () => {
       '在资源管理器中显示',
       '重新归类为…',
       '复制文件名',
-      '复制完整路径'
+      '复制完整路径',
+      '属性'
     ])
     expectCleanSeparators(items)
   })
@@ -430,7 +438,15 @@ describe('fileMenuItems —— 文案与顺序', () => {
     const actions = fileActions()
     const items = fileMenuItems({ ext: 'png' }, actions)
     for (const label of labelsOf(items)) itemOf(items, label).onClick()
-    expect(actions.hits).toEqual(['open', 'reveal', 'setCover', 'reclassify', 'copyName', 'copyPath'])
+    expect(actions.hits).toEqual([
+      'open',
+      'reveal',
+      'setCover',
+      'reclassify',
+      'copyName',
+      'copyPath',
+      'props'
+    ])
   })
 
   it('重新归类：回收站里的资产置灰 + 同一句「请先还原」（判据与网格共用）', () => {
@@ -466,6 +482,55 @@ describe('fileMenuItems —— 文案与顺序', () => {
     expect(labelsOf(fileMenuItems(jpgRow!, fileActions()))).toContain('设为封面')
     const skpRow = rows.find((r) => r.ext === 'skp')
     expect(labelsOf(fileMenuItems(skpRow!, fileActions()))).not.toContain('设为封面')
+  })
+})
+
+/* ── 2b. 「属性」菜单项（2026-12-03，docs/69 §4.4 / §4.5）────────────── */
+
+/**
+ * 用户原话：「现在看不到属性也很奇怪」。
+ *
+ * 钉选浏览器那一半的断言在 `tests/pinnedBrowser.test.ts`（菜单构成在
+ * `logic/pinnedBrowser.ts`）；这里只管素材库的两个菜单。
+ */
+describe('「属性」菜单项（docs/69 §4.4）', () => {
+  it('资产菜单：紧跟「复制文件夹路径」之后（同属"这东西在哪 / 是什么"一簇）', () => {
+    const a = asset({ kind: 'model' })
+    const items = assetMenuItems([a], [a.id], assetActions())
+    const labels = labelsOf(items)
+    expect(labels).toContain('属性')
+    expect(labels.indexOf('属性')).toBe(labels.indexOf('复制文件夹路径') + 1)
+    expectCleanSeparators(items)
+  })
+
+  it('资产菜单：单选可用（无 title），点了走 onProps', () => {
+    const a = asset({ kind: 'model' })
+    const actions = assetActions()
+    const item = itemOf(assetMenuItems([a], [a.id], actions), '属性')
+    expect(item.disabled).toBeFalsy()
+    expect(item.title).toBeUndefined()
+    item.onClick()
+    expect(actions.hits).toEqual(['props'])
+  })
+
+  it('资产菜单：多选**置灰 + 给原因**（弹窗一次只服务一个资产）', () => {
+    const a = asset({ kind: 'model' })
+    const b = asset({ kind: 'model' })
+    const items = assetMenuItems([a, b], [a.id, b.id], assetActions())
+    const item = itemOf(items, '属性')
+    expect(item.disabled).toBe(true)
+    expect(item.title).toBe('属性仅支持单个条目')
+    expectCleanSeparators(items)
+  })
+
+  it('文件行菜单：「属性」是最后一项且永远可用（文件行天然单选，不置灰）', () => {
+    const actions = fileActions()
+    const items = fileMenuItems({ ext: 'jpg' }, actions)
+    const labels = labelsOf(items)
+    expect(labels[labels.length - 1]).toBe('属性')
+    const item = itemOf(items, '属性')
+    expect(item.disabled).toBeFalsy()
+    expectCleanSeparators(items)
   })
 })
 

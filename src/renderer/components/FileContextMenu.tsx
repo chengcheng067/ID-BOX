@@ -1,7 +1,9 @@
+import { useRef, useState } from 'react'
 import { useVault } from '../store'
 import { fileMenuItems } from '../logic/contextMenu'
 import { reclassifyBlockedReason } from '../logic/reclassify'
 import { ContextMenu } from './ContextMenu'
+import { AssetPropsDialog } from './AssetPropsDialog'
 import type { FileRow } from '../logic/fileView'
 
 /**
@@ -18,6 +20,9 @@ import type { FileRow } from '../logic/fileView'
  *   只调 `store.openReclassify([assetId])` —— 弹窗 / 预演 / 补偿 / 插件快照都在 store 那条链上，
  *   这里不复制任何编排。禁用原因用共用的 `reclassifyBlockedReason`（回收站 = 请先还原）；
  * - 复制：文件名 / 完整路径。
+ * - **属性**（2026-12-03，docs/69 §4.4）：`AssetFile` 子集（名称 / 类型 / 大小 /
+ *   分辨率 / 所属资产名），与资产属性弹窗是**同一个组件**（`AssetPropsDialog`，
+ *   `mode='file'`），不是第二套界面。
  */
 export function FileContextMenu({
   x,
@@ -43,6 +48,32 @@ export function FileContextMenu({
    */
   const asset = useVault((s) => s.assets.find((a) => a.id === assetId))
   const reclassifyBlocked = reclassifyBlockedReason(asset ? [asset] : [])
+
+  /**
+   * 「属性」弹窗（2026-12-03）。
+   *
+   * ⚠️ 必须自己接管：`ContextMenu` 每次点击都会调 `onClose()`，照单全收的话外层
+   * 会把菜单整个卸载 → 刚开的弹窗跟着消失（连一帧都看不到）。`onClick` 比 `onClose`
+   * 先执行，用同步的 `openingDialog` 标记让 `closeMenu` 这一次不上报。
+   * （与 `AssetContextMenu` 的 cover / render 接管是同一套做法。）
+   */
+  const [propsOpen, setPropsOpen] = useState(false)
+  const openingDialog = useRef(false)
+  const closeMenu = (): void => {
+    if (openingDialog.current) {
+      openingDialog.current = false
+      return
+    }
+    onClose()
+  }
+
+  /**
+   * 这一行在索引里的 `AssetFile`（拿 `w` / `h`）。
+   *
+   * `FileRow` 是展示投影，**不带**分辨率；而重新解析文件头既慢又会和索引值打架
+   * （旧记录可能压根没写 w/h）。找不到就不传 → 弹窗那一行显示「—」。
+   */
+  const fileRecord = asset?.files.find((f) => f.rel === row.rel)
 
   const items = fileMenuItems(row, {
     /**
@@ -80,8 +111,49 @@ export function FileContextMenu({
         .writeText(row.absPath)
         .then(() => setNotice('已复制完整路径'))
         .catch(() => setNotice('复制失败：系统剪贴板不可用', 'error'))
+    },
+    // 「属性」（2026-12-03，docs/69 §4.4）：先打同步标记再开弹窗，见上面 closeMenu
+    onProps: () => {
+      openingDialog.current = true
+      setPropsOpen(true)
     }
   })
 
-  return <ContextMenu x={x} y={y} items={items} onClose={onClose} minWidth={190} />
+  /**
+   * 弹窗分支**先于菜单**：属性弹窗打开期间菜单不再渲染（避免两层浮层叠着）。
+   * 关闭时两个 state 一起清，并把外层的菜单也一起收掉（`onClose` 是外层的
+   * `setFileMenu(null)`，弹窗不该留一个"看不见但还在"的菜单）。
+   */
+  if (propsOpen) {
+    return (
+      <AssetPropsDialog
+        mode="file"
+        file={{
+          name: row.name,
+          ext: row.ext,
+          size: row.size,
+          absPath: row.absPath,
+          kindLabel: row.kindLabel,
+          width: fileRecord?.w,
+          height: fileRecord?.h
+        }}
+        ownerName={asset?.name}
+        onClose={() => {
+          setPropsOpen(false)
+          onClose()
+        }}
+        onCopyPath={(text) => {
+          void navigator.clipboard
+            .writeText(text)
+            .then(() => setNotice('已复制完整路径'))
+            .catch(() => setNotice('复制失败：系统剪贴板不可用', 'error'))
+        }}
+        onReveal={(target) => {
+          void window.modvault.reveal(target)
+        }}
+      />
+    )
+  }
+
+  return <ContextMenu x={x} y={y} items={items} onClose={closeMenu} minWidth={190} />
 }

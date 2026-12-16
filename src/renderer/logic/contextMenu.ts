@@ -108,7 +108,14 @@ export const MENU_ICON = {
   chevronLeft: 'M14.5 5.5L8 12l6.5 6.5',
   chevronRight: 'M9.5 5.5L16 12l-6.5 6.5',
   /** 加号（「新建项目…」，docs/60 §4.3 W0）：24×24 网格细十字，与整体同风格 */
-  plus: ['M12 5.5v13', 'M5.5 12h13']
+  plus: ['M12 5.5v13', 'M5.5 12h13'],
+  /**
+   * 圆圈 + 「i」（「属性」，2026-12-03 docs/69 §4.5）。
+   *
+   * 与 `pinnedBrowser.ts` 的 `MENU_ICON_INFO` 是**同一份几何**（两个模块的图标表
+   * 各自独立，改动必须同步）：外圈闭合圆 + 一点一竖，资源管理器同款 info 字形。
+   */
+  info: ['M12 3.6a8.4 8.4 0 1 0 0 16.8 8.4 8.4 0 0 0 0-16.8z', 'M12 7.4h.01', 'M12 11v5.6']
 } as const
 
 /* ────────────────────────────────────────────────────────────────────────────
@@ -204,6 +211,13 @@ export interface AssetMenuActions {
   onToggleFavorite: (next: boolean) => void
   onCopyName: () => void
   onCopyFolderPath: () => void
+  /**
+   * 「属性」（2026-12-03，docs/69 §4.4）：打开只读的资产元数据弹窗。
+   *
+   * 数据全部来自 Dexie 里的 `Asset` 记录（**零新 IPC**）。多选时置灰 +
+   * `title="属性仅支持单个条目"`（与「更换封面…」同款纪律）。
+   */
+  onProps: () => void
   /** 「保留这份，其余移入回收站」 */
   onKeepThis: () => void
   onDelete: () => void
@@ -381,6 +395,22 @@ export function assetMenuItems(
     icon: MENU_ICON.copy,
     onClick: actions.onCopyFolderPath
   })
+  /**
+   * 「属性」（2026-12-03，docs/69 §4.4 / D9）。
+   *
+   * 紧跟「复制文件夹路径」：两者都是"我想知道这东西到底在哪 / 是什么"，
+   * 放在同一簇里用户不必上下找。
+   *
+   * 多选**置灰 + 给原因**（docs/61 纪律）：弹窗一次只服务一个资产，
+   * 选 N 个时"显示哪一条"没有唯一答案 —— 灰掉而不是随便显示第一条。
+   */
+  items.push({
+    label: '属性',
+    icon: MENU_ICON.info,
+    disabled: single === null,
+    ...(single === null ? { title: '属性仅支持单个条目' } : {}),
+    onClick: actions.onProps
+  })
   if (!firstIsReveal) {
     items.push({ label: '打开文件位置', icon: MENU_ICON.folder, onClick: actions.onReveal })
   }
@@ -433,6 +463,14 @@ export interface FileMenuActions {
   reclassifyBlocked?: string | null
   onCopyName: () => void
   onCopyPath: () => void
+  /**
+   * 「属性」（2026-12-03，docs/69 §4.4）：文件视图里右键的是**文件**，
+   * 弹窗显示 `AssetFile` 子集（名称 / 类型 / 大小 / 分辨率 / 所属资产名）——
+   * 与资产弹窗是**同一个组件**（`AssetPropsDialog`），靠 props 切模式。
+   *
+   * 这里**不置灰**：文件行右键天然只有单个目标，没有多选语义。
+   */
+  onProps: () => void
 }
 
 /**
@@ -489,6 +527,12 @@ export function fileMenuItems(row: { readonly ext: string }, actions: FileMenuAc
   items.push('separator')
   items.push({ label: '复制文件名', icon: MENU_ICON.file, onClick: actions.onCopyName })
   items.push({ label: '复制完整路径', icon: MENU_ICON.copy, onClick: actions.onCopyPath })
+  /**
+   * 「属性」（2026-12-03，docs/69 §4.4）：紧跟复制簇 —— 文件行天然单选，不置灰。
+   * 显示的是 `AssetFile` 子集（名称 / 类型 / 大小 / 分辨率 / 所属资产名），
+   * 与资产弹窗共用 `AssetPropsDialog`（props 切模式），不是第二套界面。
+   */
+  items.push({ label: '属性', icon: MENU_ICON.info, onClick: actions.onProps })
   return normalizeMenuItems(items)
 }
 
