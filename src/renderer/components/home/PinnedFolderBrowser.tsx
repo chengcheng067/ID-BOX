@@ -1195,13 +1195,35 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
       toEntryName: targetName,
       names: [...names]
     })
-    if (res.ok) {
-      refresh()
-      // 顺序表里摘掉移走的条目
-      dropEntriesFromOrder(pinId, relPath, names)
-      setNotice(`已移入「${targetName}」${res.placed.length} 项`)
-    } else {
+    if (!res.ok) {
       setNotice(res.error)
+      return
+    }
+    const placedNames = res.placed.map((item) => item.name)
+    // 三态文案（QA-REPORT：`ok:true` 也可能一条都没动成 —— 重名整条拒 U4 时
+    // `placed:[]` + `failed:[{name,message:'名称已存在'}]`，此时绝不能说"已移入 0 项"）
+    if (placedNames.length === 0) {
+      // 全失败：直接报第一条失败原因（pinnedMove.ts 的 message 已是中文单行）
+      setNotice(res.failed[0]?.message ?? '移入失败，请重试', 'error')
+      return
+    }
+    refresh()
+    // 顺序表里**只**摘掉真的移走了的条目（失败项还留在本层，摘了会让它们丢位置）
+    dropEntriesFromOrder(pinId, relPath, placedNames)
+    if (res.failed.length === 0) {
+      setNotice(`已移入「${targetName}」${placedNames.length} 项`)
+    } else {
+      // 部分成功：与删除撤销条同款的汇总口径（最多列 3 条）
+      const summary = res.failed
+        .slice(0, 3)
+        .map((f) => `${f.name}：${f.message}`)
+        .join('；')
+      setNotice(
+        res.failed.length + res.placed.length === names.length
+          ? `已移入 ${placedNames.length} 项，${res.failed.length} 项未移入：${summary}`
+          : `已移入「${targetName}」${placedNames.length} 项，${res.failed.length} 项未移入：${summary}`,
+          'error'
+        )
     }
   }, [pinId, relPath, refresh, setNotice])
 
@@ -2276,7 +2298,7 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
                   >
                     {/* 首列：拖出抓手（28px 方块，hover 显形六点 grip）+ 内拖本体 */}
                     <span
-                      className="group/grip relative flex h-7 w-7 shrink-0 items-center justify-center"
+                      className="group/grip relative flex h-7 w-7 shrink-0 cursor-grab items-center justify-center"
                       draggable
                       onDragStart={(e) => beginSystemDragPin(
                         e, entry.name, { pinId, dirRel: relPath, name: entry.name },
@@ -2436,7 +2458,7 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
                   >
                     {/* 拖出抓手（图标视图磁贴）：与本体是不同 DOM 元素，各自 draggable */}
                     <span
-                      className={`group/grip relative flex ${gridMetrics.tile} items-center justify-center overflow-hidden rounded-lg ${
+                      className={`group/grip relative flex ${gridMetrics.tile} cursor-grab items-center justify-center overflow-hidden rounded-lg ${
                         entry.isDir ? 'bg-accent-tint text-accent' : 'border border-line bg-surface text-secondary'
                       }`}
                       draggable
