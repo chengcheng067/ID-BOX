@@ -61,6 +61,20 @@ export const IPC = {
    * main 回退到 `resolveDragIcon(thumbName)`。
    */
   dragStart: 'drag:start',
+  /**
+   * **钉选条目**拖出到外部软件（2026-12 docs/69 §3.2，取舍 D1）：必须**新开**这条通道，
+   * 不能复用 `drag:start` —— 后者的 `isWithinRoot(libraryDir)` 守卫只认素材库根，
+   * 钉选目录不在库内会被直接拒掉。
+   *
+   * payload = `DragStartPinInput`（`pinId` + `dirRel` + 单段 `name`）+ 可选 `cardPng`。
+   * **渲染层绝不传绝对路径**：主进程按 `pinId` 白名单自己解析（`resolvePinnedRootById`
+   * + `resolveWithinPinRoot` + `validateEntryName`），与 docs/61 的钉选写通道铁律同款。
+   *
+   * ⚠️ **`ipcMain.on` 不是 `handle`**（`webContents.startDrag` 要在 dragstart 的同步段
+   * 发起，同 `drag:start` 的理由）；⚠️ 渲染层调用方的 `ev.preventDefault()` 必须是
+   * dragstart 第一步（防 `DoDragDrop` 重入崩溃，见 `logic/dragOut.ts` 文件头）。
+   */
+  dragStartPin: 'drag:startPin',
   thumbEnsure: 'thumb:ensure',
   /**
    * 生成 / 复用 **≤1024 预览图**（docs/26 方案 C + H，拖拽卡片用）。
@@ -188,6 +202,13 @@ export const IPC = {
    * 「立即检查」按钮用）；返回 `UpdateInfo`。**永不 reject**（失败写在 `error` 字段）。
    */
   checkUpdate: 'app:checkUpdate',
+  // ── 2026-12 授权系统（v1.4，机器码激活） ─────────────────────────
+  /** 本地授权状态（只读凭证 + 签名校验，不联网）。返回 LicenseStateResult */
+  licenseState: 'license:state',
+  /** 激活（联网）。入参 code: string；返回 LicenseStateResult。永不 reject */
+  licenseActivate: 'license:activate',
+  /** 解绑本机（联网）。无入参；返回 LicenseStateResult。永不 reject */
+  licenseUnbind: 'license:unbind',
   /**
    * 用系统默认浏览器打开 http(s) 外链（「去下载」按钮）。
    * 与 `openPath` 分开：`shell.openPath` 是给本地路径用的，喂 URL 在 Windows 上
@@ -407,6 +428,15 @@ export const IPC = {
   packageImportApply: 'package:importApply',
   /** main → renderer on：导入进度 `{ done, total }`。 */
   packageImportProgress: 'package:importProgress',
+  // ── DEV 假数据注入（小红书宣传截图专用，2026-12-07）────────────────────────
+  /**
+   * invoke：渲染层把假资产清单交给主进程暂存；主进程在 `before-quit` 时落盘到
+   * `<userData>/dev-assets.json`，下次启动（带 `--user-data-dir` 的隔离假 dev）
+   * 由主进程读回、渲染层注入 store。**只在 `process.env.IDBOX_DEV_DATA === '1'`
+   * 时注册 handler**；生产包（打包构建）环境变量恒为 undefined，通道不存在、
+   * 渲染层能力探测跳过，零影响。详见 `logic/devAssets.ts` 文件头。
+   */
+  devAssetsSave: 'dev:assetsSave',
   // ── 项目文件夹模板 / 首页快速访问（docs/60 §4-§6）────────────────────────
   //
   // 铁律 `ipc.ts:3`：以下通道必须同时存在于 shared/ipc.ts + preload/index.ts + main/index.ts。
@@ -592,6 +622,34 @@ export const IPC = {
    * 返回 `FsRevealEntryResult`（**永不 reject**，失败收口 `{ok:false, reason, error}`）。
    */
   fsRevealEntry: 'fs:revealEntry',
+  // ── 2026-12-16 docs/69：钉选内移动 + 条目属性（T02） ──────────────────────
+  /**
+   * invoke：把钉选目录里的若干条目**移动**到同 pin 的另一个子目录（应用内拖拽「拖进子夹」）。
+   *
+   * 为什么不复用 `fs:copyIntoPin`（docs/69 §1.4）：① 语义不同 —— 内移的源和目标都在
+   * 钉选根内，`copyIntoPin` 的 G3-G12 守卫是为「外部 → 钉选」设计的，套上来要么误拒要么白跑；
+   * ② 性能 —— 同盘 `rename` 是 O(1) 元数据操作，复制语义对"拖一个文件夹进子夹"浪费 IO；
+   * ③ 失败语义 —— 内移失败的唯一合理原因是"目标已存在同名"或"权限"，不需要空间预检回退。
+   *
+   * 入参 `FsMoveEntriesInPinInput`（`pinId` + `fromDirRel` + `toEntryName` + `names`）；
+   * 目标目录由主进程**自己拼**（`fromDirRel` + `toEntryName`），**不接受渲染层拼好的路径**
+   * （防注入）。守卫链见 `main/pinnedMove.ts`：id 白名单 → 逐段越界校验 → 单段名合法 →
+   * 目标存在且是目录 → 重名**整条拒**（U4，不自动改名）→ `renameSync`。
+   * 返回 `FsMoveEntriesInPinResult`：**部分失败不整批失败**，**永不 reject**。
+   */
+  fsMoveEntriesInPin: 'fs:moveEntriesInPin',
+  /**
+   * invoke：取钉选目录里**一个条目**的文件系统属性（2026-12 docs/69 §4.3，取舍 D9）。
+   *
+   * 为什么不给 `FsEntry` 加字段：列目录 IPC 的负载会变重（2000 条 × 每层），
+   * 而属性是"点开弹窗才要"的低频数据。入参 `FsEntryPropsInput`，守卫与
+   * `fs:entryThumb` 同款（id 白名单 + `resolveWithinPinRoot` + `validateEntryName`）。
+   * 返回 `FsEntryPropsResult`：一次 `statSync` 拿 birthtime / mtime / size / isDir +
+   * `absPath`（**仅用于展示与「复制路径」**，不进 store）；图片类条目额外读文件头 64KB
+   * 探测像素宽高（`shared/imageSize.ts` 的 `imageSizeOf` 口径，零像素解码），读不出静默省略。
+   * **永不 reject**，失败收口 `{ok:false, error}`（中文单行）。
+   */
+  fsEntryProps: 'fs:entryProps',
   // ── 「关闭窗口」询问（2026-11 用户需求）──────────────────────────
   //
   // 三段式，结构照 `importConflictAsk` / `importConflictAnswer` / `importConflictExpired`
@@ -838,6 +896,114 @@ export interface FsCancelCopyBatchInput {
 
 /** `fs:cancelCopyBatch` 返回：`ok:true` 表示已置位（批次可能已在收尾，不保证一定停下） */
 export type FsCancelCopyBatchResult = { ok: true } | FsWriteFailure
+
+/* ── 钉选内移动 / 条目属性 / 钉选拖出（2026-12 docs/69 T02）──────────────────── */
+
+/**
+ * `fs:moveEntriesInPin` 入参（应用内拖拽「拖进子夹」）。
+ *
+ * ⚠️ **目标目录只传子夹名**（`toEntryName`），不传拼好的路径：主进程自己用
+ * `fromDirRel + '/' + toEntryName` 拼，再逐段过 `resolveWithinPinRoot`
+ * （防注入，docs/69 §1.4 G3）。`fromDirRel` / `toEntryName` 都空串 = 钉选根。
+ *
+ * `names` 是**单段条目名**（不是绝对路径）—— 与所有钉选写通道同口径：
+ * 渲染层不知道钉选根在哪，按名字传，主进程按 id 白名单解析。
+ */
+export interface FsMoveEntriesInPinInput {
+  pinId: string
+  /** 源所在目录（相对钉选根，posix；`''` = 钉选根） */
+  fromDirRel: string
+  /** 目标子夹名（单段；`''` = 目标就是钉选根。主进程校验它存在且是目录） */
+  toEntryName: string
+  /** 要移动的条目名（单段；一次拖多个 = 多条。主进程逐条校验，部分失败不整批失败） */
+  names: readonly string[]
+}
+
+/** 一个成功移入的条目 */
+export interface FsMovedItem {
+  /** 条目名（内移不改名，U4 重名整条拒，所以 `name === sourceName`） */
+  name: string
+  /** 恒 false（v1.4 不自动改名；留字段是为了 v1.5 加"自动改名"时不动契约） */
+  renamed: boolean
+  isDir: boolean
+}
+
+/** 一个移动失败的条目（中文单行，可直接展示） */
+export interface FsMoveFailedItem {
+  name: string
+  message: string
+}
+
+/**
+ * `fs:moveEntriesInPin` 返回：**永不 reject**，部分失败不整批失败。
+ *
+ * `ok:false` 只发生在**整批前置守卫**失败（pinId 不在白名单 / 目录越界 / 目标子夹
+ * 不存在或不是目录 / 条目名非法）—— 这时一个条目都没动。逐条阶段的失败进 `failed`。
+ */
+export type FsMoveEntriesInPinResult =
+  | {
+      ok: true
+      placed: FsMovedItem[]
+      failed: FsMoveFailedItem[]
+      /** 目标目录里本来就有同名条目而**跳过**的数量（U4：整条拒，不自动改名） */
+      exists: number
+    }
+  | { ok: false; reason: 'guard' | 'exists' | 'io' | 'invalid'; error: string }
+
+/**
+ * `fs:entryProps` 入参（属性弹窗，docs/69 §4.3）。
+ *
+ * ⚠️ 与 `renderer/logic/pinnedBrowser.ts` 里渲染层自带的同名结构类型**逐字段一致**
+ * （那边是 T02 并行落地时的先行声明）；渲染层已改为从本文件引类型。
+ */
+export interface FsEntryPropsInput {
+  pinId: string
+  /** 相对钉选根的目录路径（钉选根 = `''`） */
+  dirRel: string
+  /** 单段条目名 */
+  name: string
+}
+
+/**
+ * `fs:entryProps` 返回：**永不 reject**，错误是中文单行。
+ *
+ * ⚠️ `absPath` 纪律（docs/69 §8.2）：只允许进属性弹窗的**局部 state**（展示 +
+ * 「复制路径」按钮），**绝不进 store / 不进组件持久化 state / 不进 settings**。
+ */
+export type FsEntryPropsResult =
+  | {
+      ok: true
+      /** 绝对路径（仅用于展示与「复制路径」） */
+      absPath: string
+      isDir: boolean
+      /** 字节数（文件；目录省略 —— v1.4 不做递归统计） */
+      size?: number
+      /** 创建时间（NTFS 有值；其它文件系统省略） */
+      birthtimeMs?: number
+      /** 修改时间 */
+      mtimeMs?: number
+      /** 图片类条目的像素宽（读头探测，失败省略） */
+      width?: number
+      height?: number
+    }
+  | { ok: false; error: string }
+
+/**
+ * `drag:startPin` 载荷（钉选条目拖出到外部软件，docs/69 §3.2，取舍 D1）。
+ *
+ * ⚠️ 渲染层**绝不传绝对路径**（同 `ClipboardWriteInput` 的理由：渲染层不知道钉选根
+ * 在哪，让它猜等于把"路径从哪来"从白名单里拿掉）。主进程按 `pinId` 白名单解析。
+ *
+ * ⚠️ v1.4 只支持**单选**拖出（取舍 D8 / U3）：`webContents.startDrag({file})` 只接受
+ * 单个文件，多选拖出要 CF_HDROP 多文件协议，主进程没有现成实现。
+ */
+export interface DragStartPinInput {
+  pinId: string
+  /** 条目所在目录（相对钉选根；`''` = 钉选根） */
+  dirRel: string
+  /** 单段条目名（目录也支持：拖文件夹到外部软件是常见动作） */
+  name: string
+}
 
 /* ── 系统剪贴板里的文件列表（docs/25 TODO-16）──────────────────────────────── */
 
@@ -1155,6 +1321,19 @@ export interface PluginLinkStatus {
    * 判据与四态见 `shared/pluginInstall.ts`。
    */
   install?: PluginInstallStatus
+}
+
+// ── 授权系统（v1.4，2026-12-16 拍板） ─────────────────────────────
+//
+// 三通道：getState（本地只读）/ activate（联网激活）/ unbind（解绑本机）。
+// 全部 invoke，永不 reject；失败原因写在返回值的 message 字段。
+
+export interface LicenseStateResult {
+  state: 'activated' | 'locked' | 'offline_expired' | 'not_activated'
+  reason: string
+  message: string
+  maskedCode: string | null
+  deviceCount: number | null
 }
 
 // ── 一键打包与素材同步：契约类型从 packageFormat.ts 单一定义、此处转出 ──────
