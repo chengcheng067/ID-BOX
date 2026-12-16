@@ -60,10 +60,22 @@ export interface LicenseRpcResult {
   limit?: number
 }
 
-/** 可注入的 SDK 形状（只用到 rpc，避免依赖完整类型） */
+/**
+ * 可注入的 SDK 形状（只用到 rpc，避免依赖完整类型）。
+ *
+ * ⚠️ `error` 的类型必须与 `releaseService.ts` 的 `ReleaseRpcClient` 一致
+ * （`{ message: string } | null`），否则 `index.ts` 把同一个 `getSdkClient()`
+ * 同时喂给两个模块时会 TS2322（2026-12-17 实测踩过）。
+ *
+ * 为什么是 `{ message: string } | null` 而不是 `unknown`：
+ * SDK 的 `database.rpc` 是 PostgREST 语义，`await` 后得 `{ data, error }`，
+ * `error` 是 PostgREST 的错误对象（必有 `message`）；`null` 表示无错误。
+ * 本模块只把 `error` 当布尔用（`if (error)` → 中文兜底文案），不读 `.message`，
+ * 所以收窄类型不会丢信息；真正要读 message 的地方（releaseService）本来就这么声明。
+ */
 export interface LicenseRpcClient {
   database: {
-    rpc(fn: string, args: Record<string, unknown>): Promise<{ data: unknown; error: unknown }>
+    rpc(fn: string, args: Record<string, unknown>): Promise<{ data: unknown; error: { message: string } | null }>
   }
 }
 
