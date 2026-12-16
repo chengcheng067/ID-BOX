@@ -335,6 +335,13 @@ export interface PinnedEntryMenuActions {
   /** 行内重命名（仅单选出现） */
   onRename: () => void
   onCopyPath: () => void
+  /**
+   * 「属性」（2026-12-03，docs/69 §4.5）：打开只读的属性弹窗。
+   *
+   * 只有**单选**才有意义（弹窗一次只服务一个条目），多选时菜单项置灰 +
+   * `title="属性仅支持单个条目"`，回调里也要再守一道（`single === null` 直接返回）。
+   */
+  onProps: () => void
   /** 2026-12-02：把选中项写进**系统**剪贴板（effect=copy），资源管理器里可直接粘出来 */
   onCopyFiles: () => void
   /** 同上，但 effect=cut（只写标记、**不删源**；源在粘贴那一刻才被接收方处理） */
@@ -410,6 +417,22 @@ export function pinnedEntryMenuItems(
     icon: MENU_ICON_COPY,
     disabled: count !== 1,
     onClick: actions.onCopyPath
+  })
+  /**
+   * 「属性」（2026-12-03，docs/69 §4.5 / D10）：紧跟「复制路径」，在「压缩」那一簇之前。
+   *
+   * 为什么放这里而不是菜单最顶：资源管理器的属性也在菜单尾部；条目菜单已有 10+ 项，
+   * 属性不是高频动作，不该抢「打开」的位次（docs/69 D10 的决定性理由）。
+   *
+   * 多选**置灰而不是消失**，且必须给原因（docs/61 纪律：置灰不给理由 = 用户以为坏了）：
+   * 属性弹窗一次只服务一个条目，选 N 个时"显示哪一个"没有唯一答案。
+   */
+  items.push({
+    label: '属性',
+    icon: MENU_ICON_INFO,
+    disabled: count !== 1,
+    title: count !== 1 ? '属性仅支持单个条目' : undefined,
+    onClick: actions.onProps
   })
   items.push({
     label: '压缩',
@@ -547,6 +570,17 @@ const MENU_ICON_REFRESH = [
   'M4.2 9.6a8 8 0 0 1 13.2-3l3.2 3M19.8 14.4a8 8 0 0 1-13.2 3l-3.2-3'
 ] as const
 const MENU_ICON_SORT = ['M7.6 4.5v15M4.5 16.5l3.1 3 3.1-3', 'M16.4 19.5v-15M13.3 7.5l3.1-3 3.1 3'] as const
+/**
+ * 圆圈 + 「i」（「属性」，2026-12-03 docs/69 §4.5）。
+ *
+ * 与既有图标同一套 24×24 线性网格：外圈一个闭合圆（`a` 弧画两笔），
+ * 里面一笔点 + 一笔竖（资源管理器同款 info 字形），14px 下认得出来。
+ */
+const MENU_ICON_INFO = [
+  'M12 3.6a8.4 8.4 0 1 0 0 16.8 8.4 8.4 0 0 0 0-16.8z',
+  'M12 7.4h.01',
+  'M12 11v5.6'
+] as const
 
 /* ────────────────────────────────────────────────────────────────────────────
  * 主进程写通道探针
@@ -729,6 +763,42 @@ export function pinnedThumbApi(): PinnedThumbApi | null {
   const api = window.modvault as unknown as Record<string, unknown> | undefined
   if (!api) return null
   return typeof api.pinnedFileThumb === 'function' ? (api as unknown as PinnedThumbApi) : null
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * 属性弹窗的数据通道（`fs:entryProps`，docs/69 §4.3）
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * 契约类型**统一从 `shared/ipc` 引**（T02 已在 `shared/ipc.ts` 落地
+ * `FsEntryPropsInput` / `FsEntryPropsResult`）。
+ *
+ * 这里用 `export type ... = ...` 再转出一道，是为了让既有调用方
+ * （`PinnedEntryPropsDialog.tsx` 的 `import { type FsEntryPropsInput } from './pinnedBrowser'`）
+ * 零改动 —— 类型是同一份，不存在"两套定义漂移"的风险。
+ */
+export type { FsEntryPropsInput, FsEntryPropsResult } from '../../shared/ipc'
+import type { FsEntryPropsInput, FsEntryPropsResult } from '../../shared/ipc'
+
+/** 属性通道的运行期探针（与 `pinnedThumbApi` 同款做法） */
+export interface PinnedEntryPropsApi {
+  entryProps(input: FsEntryPropsInput): Promise<FsEntryPropsResult>
+}
+
+/**
+ * 返回属性通道 API；方法缺失返回 `null`。
+ *
+ * 未就绪时弹窗**降级**为 `FsEntry` 自带的 4 个字段（name / isDir / size / mtimeMs），
+ * 拿不到的行显示「—」—— 不报错、不崩、不弹提示（属性是"看一眼"的功能，
+ * 为它打断用户没有道理）。主进程落地后自然接通，渲染层零改动。
+ *
+ * ⚠️ 只在调用时碰 `window`（单测环境没有 window，单测也不会调用它）。
+ */
+export function pinnedEntryPropsApi(): PinnedEntryPropsApi | null {
+  if (typeof window === 'undefined') return null
+  const api = window.modvault as unknown as Record<string, unknown> | undefined
+  if (!api) return null
+  return typeof api.entryProps === 'function' ? (api as unknown as PinnedEntryPropsApi) : null
 }
 
 /** Quick Look 的可预览序列：只含文件（目录不能快览），保持调用方传入的渲染顺序 */

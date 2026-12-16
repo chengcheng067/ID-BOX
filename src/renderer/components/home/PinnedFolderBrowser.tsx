@@ -107,6 +107,7 @@ import { IconFolder, IconList, IconGrid, IconRefresh, IconPlus, IconTrash } from
 import { PinnedBrowserMenu } from './PinnedBrowserMenu'
 import { BottomStackItem } from '../BottomStack'
 import { PinnedQuickLook } from './PinnedQuickLook'
+import { PinnedEntryPropsDialog } from './PinnedEntryPropsDialog'
 import { PinnedTrashPanel } from './PinnedTrashPanel'
 import { PinnedThumbVisual } from './PinnedThumb'
 import './pinned-browser.css'
@@ -501,6 +502,14 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
     } | null
   >(null)
   const [sortMenuAt, setSortMenuAt] = useState<{ x: number; y: number } | null>(null)
+  /**
+   * 「属性」弹窗要看的那个条目（2026-12-03，docs/69 §4.2 / §4.5）。
+   *
+   * 只存 `FsEntry`（name / isDir / size / mtimeMs）—— **绝对路径不进这里**：
+   * 弹窗自己经 `entryProps` 通道拿 absPath，且只活在弹窗的局部 state 里
+   * （关掉即随组件卸载销毁），不进 store、不进标签页快照。
+   */
+  const [propsEntry, setPropsEntry] = useState<FsEntry | null>(null)
   /** 图标大小浮层（2026-12-01）：与排序浮层同一个外壳、同一条 Esc 层语义 */
   const [sizeMenuAt, setSizeMenuAt] = useState<{ x: number; y: number } | null>(null)
   const [dialog, setDialog] = useState<
@@ -1637,6 +1646,10 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
       onCopyPath: () => {
         if (single !== null) copyEntryPath(single)
       },
+      // 「属性」（2026-12-03，docs/69 §4.5）：只存条目本身，绝对路径由弹窗自己取
+      onProps: () => {
+        if (single !== null) setPropsEntry(single)
+      },
       onCopyFiles: () => writeClipboardTargets(targets, 'copy'),
       onCutFiles: () => writeClipboardTargets(targets, 'cut'),
       onCompress: () => compressTargets(targets),
@@ -2458,6 +2471,20 @@ export function PinnedFolderBrowser(props: PinnedFolderBrowserProps): ReactEleme
             anchorRef.current = name
           }}
           onClose={() => setQuickLookName(null)}
+        />
+      ) : null}
+
+      {/* ── 条目「属性」弹窗（2026-12-03，docs/69 §4.2）：只读字段表 + 两个跳转按钮 ──
+          Esc / 层级 / 遮罩全部由 Modal 接管（层栈里它在菜单之上）；
+          「复制路径」「打开文件位置」直接复用浏览器既有的两个回调，不另写定位逻辑。 */}
+      {propsEntry !== null ? (
+        <PinnedEntryPropsDialog
+          pinId={pinId}
+          dirRel={relPath}
+          entry={propsEntry}
+          onClose={() => setPropsEntry(null)}
+          onReveal={(entry) => revealEntry(entry)}
+          onCopyPath={(entry) => copyEntryPath(entry)}
         />
       ) : null}
     </div>

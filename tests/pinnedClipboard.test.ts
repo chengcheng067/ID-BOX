@@ -248,6 +248,8 @@ describe('菜单位置（与资源管理器一致）', () => {
     onReveal: () => undefined,
     onRename: () => undefined,
     onCopyPath: () => undefined,
+    // 2026-12-03（docs/69 §4.5）：条目「属性」弹窗
+    onProps: () => undefined,
     onCopyFiles: () => undefined,
     onCutFiles: () => undefined,
     onCompress: () => undefined,
@@ -353,6 +355,8 @@ describe('pinnedEntryMenuItems —— 「在新标签页打开」只对单选目
     onReveal: () => undefined,
     onRename: () => undefined,
     onCopyPath: () => undefined,
+    // 2026-12-03（docs/69 §4.5）：条目「属性」弹窗
+    onProps: () => undefined,
     onCopyFiles: () => undefined,
     onCutFiles: () => undefined,
     onCompress: () => undefined,
@@ -404,5 +408,71 @@ describe('pinnedEntryMenuItems —— 「在新标签页打开」只对单选目
     expect(item?.title).toBe('最多 10 个标签，请先关掉一些')
     const open = clickable(items, '打开')
     expect(open?.disabled).toBe(false)
+  })
+})
+
+/* ── 6. T04 · 条目菜单「属性」（docs/69 §4.5）────────────────────────── */
+
+/**
+ * 用户原话：「现在看不到属性也很奇怪」。
+ *
+ * 素材库那一半的断言在 `tests/contextMenu.test.ts`；这里只管钉选浏览器的条目菜单。
+ */
+describe('pinnedEntryMenuItems —— 「属性」（docs/69 §4.5）', () => {
+  const baseActions = {
+    onOpen: () => undefined,
+    onOpenInNewTab: () => undefined,
+    onOpenWith: () => undefined,
+    onReveal: () => undefined,
+    onRename: () => undefined,
+    onCopyPath: () => undefined,
+    // 2026-12-03（docs/69 §4.5）：条目「属性」弹窗
+    onProps: () => undefined,
+    onCopyFiles: () => undefined,
+    onCutFiles: () => undefined,
+    onCompress: () => undefined,
+    onExtract: () => undefined,
+    onDelete: () => undefined
+  }
+
+  it('单选：可用、无 title，且紧跟「复制路径」之后（在「压缩」之前）', () => {
+    const labels = labelsOf(pinnedEntryMenuItems([entry('a.txt')], true, baseActions))
+    expect(labels).toContain('属性')
+    expect(labels.indexOf('属性')).toBe(labels.indexOf('复制路径') + 1)
+    expect(labels.indexOf('属性')).toBeLessThan(labels.indexOf('压缩'))
+    const item = clickable(pinnedEntryMenuItems([entry('a.txt')], true, baseActions), '属性')
+    expect(item?.disabled).toBeFalsy()
+    expect(item?.title).toBeUndefined()
+  })
+
+  it('多选：**置灰 + 给原因**（弹窗一次只服务一个条目，不解释 = 用户以为坏了）', () => {
+    const items = pinnedEntryMenuItems(
+      [entry('a.txt'), entry('b.txt'), entry('子夹', true)],
+      true,
+      baseActions
+    )
+    const item = clickable(items, '属性')
+    expect(item).toBeDefined()
+    expect(item?.disabled).toBe(true)
+    expect(item?.title).toBe('属性仅支持单个条目')
+  })
+
+  it('点了走 onProps（不借用 onCopyPath / onReveal —— 三条路互不借用）', () => {
+    let props = false
+    let copied = false
+    const items = pinnedEntryMenuItems([entry('a.txt')], true, {
+      ...baseActions,
+      onProps: () => {
+        props = true
+      },
+      onCopyPath: () => {
+        copied = true
+      }
+    })
+    const item = clickable(items, '属性')
+    expect(item).toBeDefined()
+    item?.onClick()
+    expect(props).toBe(true)
+    expect(copied).toBe(false)
   })
 })
