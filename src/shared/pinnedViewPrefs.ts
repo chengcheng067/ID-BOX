@@ -22,7 +22,13 @@
  */
 
 export type PinnedViewMode = 'list' | 'grid'
-export type PinnedSortKey = 'name' | 'mtime' | 'size' | 'kind'
+/**
+ * 排序键。`'custom'`（2026-12 docs/69 §2.2）= 用户拖拽出来的手动顺序，
+ * 顺序数据本身存在顶层键 `Settings.pinnedEntryOrder`（取舍 D4），**不在**这张偏好表里；
+ * 这里只多一个合法取值。`DEFAULT_PINNED_VIEW_PREFS` 不变（仍是 `name`），
+ * 老用户升级后界面零位移。
+ */
+export type PinnedSortKey = 'name' | 'mtime' | 'size' | 'kind' | 'custom'
 export type PinnedSortDir = 'asc' | 'desc'
 /**
  * 图标视图列宽档位（2026-12-01 用户需求②）：超大 / 大 / 中 / 小。
@@ -71,7 +77,9 @@ export function normalizePinnedViewPrefs(raw: unknown): PinnedViewPrefs {
   return {
     view: r.view === 'grid' ? 'grid' : 'list',
     sortKey:
-      r.sortKey === 'mtime' || r.sortKey === 'size' || r.sortKey === 'kind' ? r.sortKey : 'name',
+      r.sortKey === 'mtime' || r.sortKey === 'size' || r.sortKey === 'kind' || r.sortKey === 'custom'
+        ? r.sortKey
+        : 'name',
     sortDir: r.sortDir === 'desc' ? 'desc' : 'asc',
     gridSize:
       r.gridSize === 'xl' || r.gridSize === 'lg' || r.gridSize === 'sm' ? r.gridSize : 'md'

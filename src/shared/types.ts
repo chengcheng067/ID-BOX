@@ -3,6 +3,7 @@ import type { ClassifyConfidence } from './classifyCrossCheck'
 import { DEFAULT_PINNED_LIST_NAME_WIDTH } from './listNameWidth'
 import { DEFAULT_PROJECT_TEMPLATES } from './projectTemplate'
 import type { PinnedViewPrefsMap } from './pinnedViewPrefs'
+import type { PinnedEntryOrderMap } from './pinnedEntryOrder'
 
 /** 7-Zip 官方下载页（未就绪时给用户的可行动入口） */
 export const SEVEN_ZIP_DOWNLOAD_URL = 'https://7-zip.org/'
@@ -1095,6 +1096,24 @@ export interface Settings {
    */
   pinnedViewPrefs: PinnedViewPrefsMap
   /**
+   * 钉选浏览器条目排的**手动顺序**（2026-12 docs/69 §2.1，排序「自定义」档的数据落点）。
+   *
+   * 形状：`pinId → dirRel → 条目名数组`（`dirRel` 是相对钉选根的 posix 路径，`''` = 根）。
+   * 刻意做成**顶层键**而不是塞进 `pinnedViewPrefs[].customOrder`（取舍 D4）：偏好表的
+   * 归一化是逐字段白名单 + 32 键封顶，顺序表体积是 O(条目数×目录数) 的不同量级，
+   * 混一张表会让封顶语义失效；`pinnedListNameWidth` / `homeFolderOrder` 已是
+   * 「顶层键 + `z.unknown()` + 读档写档各收口一次」的先例，本键照抄，升级零迁移。
+   *
+   * **数组顺序即显示顺序**；表里没有的条目（新增文件）追加到末尾、表里有但已删的
+   * 条目自然过滤（幽灵条目规则，取舍 D6）；目录组与文件组各自内部生效、目录恒在前
+   * （取舍 D12）。**只在用户拖拽改序时写盘**，加载时不写回（避免写放大）。
+   *
+   * 归一化唯一入口：`shared/pinnedEntryOrder.ts#normalizePinnedEntryOrderMap`
+   * （脏值只丢那一组 / 那一目录、64 目录/pin + 2000 条目/目录封顶）。
+   * **不入打包白名单**（pin id 是机器本地锚点，与 `pinnedViewPrefs` 同理由）。
+   */
+  pinnedEntryOrder: PinnedEntryOrderMap
+  /**
    * 钉选浏览器**列表视图「名称列」宽度**（px，2026-12-01 用户需求：
    * 「列表里类型 / 大小 / 修改时间离文件名太远」，并要求「逻辑同文件资源管理器」）。
    *
@@ -1233,6 +1252,8 @@ export const DEFAULT_SETTINGS: Settings = {
   homePinnedFolders: [],
   // 视图 / 排序记忆默认空表 = 每个文件夹首次进入都是列表视图（与新增本功能前一致）
   pinnedViewPrefs: {},
+  // 手动顺序默认空表 = 每个目录首次进入都是默认排序（与新增「自定义」档前一致）；老档缺键 → 也是 {}
+  pinnedEntryOrder: {},
   // 列表名称列宽默认 360（见 shared/listNameWidth.ts 的取值理由）；老档缺键 → 也是 360
   pinnedListNameWidth: DEFAULT_PINNED_LIST_NAME_WIDTH,
   homeFolderWallpaper: {},

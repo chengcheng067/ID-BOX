@@ -11,6 +11,9 @@ import {
   type FsCopyIntoPinInput,
   type FsCopyIntoPinResult,
   type FsCopyProgressEvent,
+  type DragStartPinInput,
+  type FsEntryPropsInput,
+  type FsEntryPropsResult,
   type FsEntryThumbInput,
   type FsExtractArchiveInput,
   type FsExtractArchiveResult,
@@ -20,6 +23,8 @@ import {
   type FsListPinnedTrashResult,
   type FsMkdirInput,
   type FsMkdirResult,
+  type FsMoveEntriesInPinInput,
+  type FsMoveEntriesInPinResult,
   type FsOpenEntryInput,
   type FsOpenEntryResult,
   type FsOpenWithInput,
@@ -373,6 +378,35 @@ const api = {
    */
   pinnedFileThumb: (input: FsEntryThumbInput): Promise<PinnedEntryThumbResult> =>
     ipcRenderer.invoke(IPC.fsEntryThumb, input),
+  /**
+   * 把钉选目录里的若干条目移到同 pin 的另一个子目录（2026-12 docs/69 §1.4，
+   * 应用内拖拽「拖进子文件夹」的写通道）。
+   *
+   * ⛔ **不复用** `copyIntoPinnedDir`：那条的守卫链是为「外部 → 钉选」设计的
+   * （库内源/目标拒 + 空间预检 + 失败回退复制），套在钉选内移动上要么误拒要么白跑；
+   * 同盘 `rename` 是 O(1) 元数据操作，对大目录复制语义浪费 IO。
+   *
+   * ⚠️ 目标只传**子夹名**（`toEntryName`）：主进程自己拼
+   * `fromDirRel + '/' + name`，渲染层不拼路径（防注入）。
+   * `toEntryName` 传空串 = 挪到源目录的**父目录**（"挪回上一层"）。
+   * ⚠️ 目标**只收单段名**（不得含分隔符，主进程 G-M4 整批拒）—— 拼法让目标恒为源的
+   * 直接子夹或父目录，所以「拖进自己的子孙目录」在构造层面不可达。
+   * ⚠️ 重名**整条拒**（U4，不自动改名），失败项进 `failed[]`（中文单行）。
+   * **永不 reject**；部分失败不整批失败。
+   */
+  moveEntriesInPin: (input: FsMoveEntriesInPinInput): Promise<FsMoveEntriesInPinResult> =>
+    ipcRenderer.invoke(IPC.fsMoveEntriesInPin, input),
+  /**
+   * 取钉选目录里一个条目的文件系统属性（2026-12 docs/69 §4.3，属性弹窗数据源）。
+   *
+   * 一次 `statSync` + （图片类）读文件头 64KB 探测宽高，**零像素解码**；
+   * 图片读不出尺寸就省略 `width`/`height`（弹窗那一行显示"—"）。
+   * ⚠️ 返回的 `absPath` **只允许进弹窗局部 state**（展示 + 复制路径按钮），
+   * 不进 store、不进组件持久化 state、不进 settings（绝对路径纪律，docs/69 §8.2）。
+   * **永不 reject**。
+   */
+  entryProps: (input: FsEntryPropsInput): Promise<FsEntryPropsResult> =>
+    ipcRenderer.invoke(IPC.fsEntryProps, input),
 
   // ── Shell ───────────────────────────────────────────────────
   openPath: (p: string): Promise<string | null> => ipcRenderer.invoke(IPC.openPath, p),
@@ -413,6 +447,25 @@ const api = {
    */
   startDrag: (absPath: string, thumbName?: string | null, cardPng?: Uint8Array | null): void => {
     ipcRenderer.send(IPC.dragStart, absPath, thumbName ?? null, cardPng ?? null)
+  },
+  /**
+   * **钉选条目**拖出到外部软件（2026-12 docs/69 §3.2，取舍 D1）。
+   *
+   * ⛔ 不能复用上面的 `startDrag`：那条的 `isWithinRoot(libraryDir)` 守卫只认素材库根，
+   * 钉选目录是用户自己的文件夹、不在库内，会被直接拒掉。
+   *
+   * ⚠️ **渲染层绝不传绝对路径**：只给 `{pinId, dirRel, name}`，主进程按 id 白名单
+   * 自己解析（`resolvePinnedRootById` + `resolveWithinPinRoot` + `validateEntryName`）。
+   *
+   * ⚠️ 调用方（渲染层的**拖出抓手**，不是条目本体）的 `ev.preventDefault()` 必须是
+   * dragstart **第一步** —— 掐死 HTML5 会话，否则与 `startDrag` 的 OLE 拖拽重入
+   * `DoDragDrop`，Windows 原生崩溃（docs/69 §8.1）。
+   *
+   * v1.4 只支持**单选**（`webContents.startDrag({file})` 只接受单个文件，取舍 D8 / U3）。
+   * 无返回值（`ipcMain.on`）：失败只落主进程日志，渲染层不需要知道。
+   */
+  dragStartPin: (input: DragStartPinInput, cardPng?: Uint8Array | null): void => {
+    ipcRenderer.send(IPC.dragStartPin, input, cardPng ?? null)
   },
   /** 生成缩略图；返回缓存文件名，无封面/失败返回 null */
   ensureThumb: (id: string, coverAbs: string | null): Promise<string | null> =>
@@ -883,6 +936,7 @@ const api = {
       ipcRenderer.off(channel, handler)
     }
   }
+
 }
 
 contextBridge.exposeInMainWorld('modvault', api)

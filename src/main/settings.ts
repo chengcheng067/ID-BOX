@@ -23,6 +23,7 @@ import { DEFAULT_UNDO_GRACE_MS, normalizeUndoGraceMs } from '../shared/undoGrace
 import { normalizeCustomTaxonomy } from '../shared/customTaxonomy'
 import { normalizeProjectTemplates } from '../shared/projectTemplate'
 import { normalizePinnedViewPrefsMap } from '../shared/pinnedViewPrefs'
+import { normalizePinnedEntryOrderMap } from '../shared/pinnedEntryOrder'
 import { clampPinnedListNameWidth } from '../shared/listNameWidth'
 import { normalizeHomeFolderOrder } from '../shared/homeFolderOrder'
 import { HEX_PATTERN, clampDimAlpha, clampWaveHeight, validHexOrNull } from '../shared/homeTide'
@@ -309,6 +310,14 @@ export const SettingsSchema = z.object({
    * 单项降级不拖垮整份 settings.json。
    */
   pinnedViewPrefs: z.unknown().optional(),
+  /**
+   * 钉选条目排的手动顺序（2026-12 docs/69 §2.1，排序「自定义」档）。同上：schema 放行
+   * 任意形状，归一化在 `normalizePinnedEntryOrderMap` 收口（脏值只丢那一组 / 那一目录、
+   * 64 目录/pin + 2000 条目/目录封顶），单项降级不拖垮整份 settings.json。
+   * ⚠️ 这里**不能**写具体形状：一个手改出来的脏数组会让整份 `safeParse` 失败，
+   * 连 `libraryDir` 一起丢（本仓库在 gridDensity / trashRetention 都踩过）。
+   */
+  pinnedEntryOrder: z.unknown().optional(),
   /**
    * 钉选浏览器列表视图的名称列宽（2026-12-01 用户需求：列宽可拖动并记住）。
    * 同上：schema 放行任意形状，归一化在 `clampPinnedListNameWidth` 收口
@@ -689,6 +698,9 @@ export function migrateSettings(raw: RawSettings): Settings {
     projectTemplates: normalizeProjectTemplates(raw.projectTemplates),
     homePinnedFolders: normalizeHomePinnedFolders(raw.homePinnedFolders),
     pinnedViewPrefs: normalizePinnedViewPrefsMap(raw.pinnedViewPrefs),
+    // 手动顺序（2026-12 docs/69 §2.1）：旧档缺键 → 空表 = 每个目录都走默认排序，
+    // 升级零迁移。脏表只丢那一组 / 那一目录，绝不拖垮整份 settings。
+    pinnedEntryOrder: normalizePinnedEntryOrderMap(raw.pinnedEntryOrder),
     // 列表名称列宽（2026-12-01）：旧档缺键 → 360 = 与改造后首次进入完全一致。
     // 只回落这一个数字，其它设置一个都不动（`.optional()` 缺键产出 undefined，
     // 直接展开会覆盖 DEFAULT_SETTINGS，所以必须在这里显式收口）。
@@ -837,6 +849,10 @@ export function normalizeSettings(s: Partial<Settings>): Settings {
   // 视图 / 排序记忆（2026-11-25）：写档前再收口一次（与读档同一口径；
   // 渲染层 patch 也可能带脏值进来）。脏值只丢那一条，不拖垮整份 settings.json。
   merged.pinnedViewPrefs = normalizePinnedViewPrefsMap(merged.pinnedViewPrefs)
+  // 手动顺序（2026-12 docs/69 §2.1）：写档前再收口一次（与读档同一口径；渲染层写入桥
+  // `logic/pinnedEntryOrder.ts` 也可能带脏值进来）。脏值只丢那一组 / 那一目录，
+  // 不拖垮整份 settings.json（单项降级纪律，docs/69 §8.7）。
+  merged.pinnedEntryOrder = normalizePinnedEntryOrderMap(merged.pinnedEntryOrder)
   // 列表名称列宽（2026-12-01）：写档前再收口一次（与读档同一口径；渲染层拖动结束
   // 会带一个新数字进来，手改档写出的字符串 / 超界值都在这里夹回 220–900 或回落 360）。
   merged.pinnedListNameWidth = clampPinnedListNameWidth(merged.pinnedListNameWidth)

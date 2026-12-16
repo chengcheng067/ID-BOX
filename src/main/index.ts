@@ -26,6 +26,8 @@ import {
   type FsCopyIntoPinInput,
   type FsCopyIntoPinResult,
   type FsEntry,
+  type FsEntryPropsInput,
+  type FsEntryPropsResult,
   type FsEntryThumbInput,
   type FsExtractArchiveInput,
   type FsExtractArchiveResult,
@@ -35,6 +37,8 @@ import {
   type FsListPinnedTrashResult,
   type FsMkdirInput,
   type FsMkdirResult,
+  type FsMoveEntriesInPinInput,
+  type FsMoveEntriesInPinResult,
   type FsOpenEntryInput,
   type FsOpenEntryResult,
   type FsOpenWithInput,
@@ -64,7 +68,8 @@ import {
   type ReclassifyApplyInput,
   type ReclassifyPlanInput,
   type TemplateScanInput,
-  type TemplateScanResult
+  type TemplateScanResult,
+  type DragStartPinInput
 } from '../shared/ipc'
 import { resolveExternalUrl, truncateUrlForLog } from '../shared/urlPolicy'
 import {
@@ -151,6 +156,11 @@ import {
   copyIntoPin,
   isValidCopyBatchId
 } from './pinnedCopy'
+// 钉选目录**内部**移动的守卫链 + 实现体（2026-12 docs/69 §1.4，`fs:moveEntriesInPin`）
+import { moveEntriesInPin } from './pinnedMove'
+// 图片尺寸读头探测（`fs:entryProps` 给图片条目补 w/h，零像素解码）
+import { readHeadForSize } from './probeSizes'
+import { isImageFileExt } from '../shared/imageExts'
 import {
   listPinnedTrash,
   moveToPinnedTrash,
@@ -1346,7 +1356,6 @@ function createWindow(): void {
     // 顶栏 -webkit-app-region: drag 负责拖动，交互元素 no-drag。
     frame: false,
     backgroundColor: '#f8fafc',
-    title: 'ID BOX',
     webPreferences: {
       preload: path.join(app.getAppPath(), 'out/preload/index.cjs'),
       sandbox: false,
@@ -1571,6 +1580,8 @@ function bootstrap(): void {
     // 不该在任务栏托盘区看到 ID BOX）；切换由 `settings:set` 里的同一次同步兜住
     syncTrayWithSettings()
     restartWatcher()
+
+
     // SketchUp 插件收件箱（docs/48 §7 / 勘察方案 A）：监听 + 启动存量扫描。
     // 放在 createWindow() 之后：`startInboxWatcher` 的派发是 at-least-once（每 3s 重发
     // 直到 ack），窗口晚一点就绪也不会丢任务。
@@ -1636,7 +1647,6 @@ app.on('window-all-closed', () => {
   void cleanupStaging(settings.libraryDir).catch(() => {})
   if (process.platform !== 'darwin') app.quit()
 })
-
 // 退出前停掉收件箱监听与派发重发：不能留着定时器在 exit 流程里继续 `webContents.send`
 app.on('will-quit', () => {
   stopInboxWatcher()
@@ -2127,6 +2137,128 @@ ipcMain.handle(IPC.fsRenameEntry, (_e, input: FsRenameEntryInput): FsRenameEntry
     return { ok: false, reason: 'io', error: '重命名失败，请重试' }
   }
 })
+
+/**
+ * `fs:moveEntriesInPin`（2026-12 docs/69 §1.4）：把钉选目录里的若干条目移到同 pin 的
+ * 另一个子目录 —— 应用内拖拽「拖进子文件夹」的写通道。
+ *
+ * **为什么不复用 `fs:copyIntoPin`**：那条通道的 G3-G12 守卫是为「外部 → 钉选」设计的
+ * （库内目标拒 / 库内源拒 / 空间预检 / 失败回退复制），套在"钉选内移动"上要么误拒要么白跑；
+ * 同盘 `rename` 是 O(1) 元数据操作，对"拖一个文件夹进子夹"这种大目录复制语义浪费 IO。
+ * 完整守卫链 G-M1…G-M8 见 `main/pinnedMove.ts` 文件头。
+ *
+ * - 渲染层只传 `pinId` + `fromDirRel` + `toEntryName`（**源目录里的子夹名**）+ `names`（单段名）——
+ *   目标绝对路径由主进程自己拼（`fromDirRel + '/' + toEntryName`），
+ *   **不接受渲染层拼好的路径**（防注入）；`toEntryName` 只收单段名（G-M4），
+ *   所以目标恒为源的直接子夹或父目录，「拖进自己的子孙目录」在构造层面不可达；
+ * - 重名**整条拒**（U4 用户拍板：不自动改名，给最保守行为；自动改名登记 v1.5）；
+ * - **部分失败不整批失败**：逐条执行，失败项进 `failed[]`（中文单行，绝不泄露系统英文串）；
+ * - 守卫拒绝记 `ipc:guard` warn；全程 try/catch，**永不 reject**。
+ */
+ipcMain.handle(
+  IPC.fsMoveEntriesInPin,
+  (_e, input: FsMoveEntriesInPinInput): FsMoveEntriesInPinResult => {
+    try {
+      const pinId = typeof input?.pinId === 'string' ? input.pinId : ''
+      const root = resolvePinnedRootById(pinId)
+      if (!root.ok) return { ok: false, reason: 'guard', error: root.error }
+      const result = moveEntriesInPin({
+        rootAbs: root.absPath,
+        fromDirRel: typeof input?.fromDirRel === 'string' ? input.fromDirRel : '',
+        toEntryName: typeof input?.toEntryName === 'string' ? input.toEntryName : '',
+        names: Array.isArray(input?.names) ? input.names : []
+      })
+      if (result.ok) {
+        logInfo('fs:moveEntriesInPin', {
+          pinId,
+          placed: result.placed.length,
+          failed: result.failed.length,
+          exists: result.exists
+        })
+      } else {
+        logWarn('fs:moveEntriesInPin-failed', { pinId, reason: result.reason, error: result.error })
+      }
+      return result
+    } catch (err) {
+      logError('fs:moveEntriesInPin-failed', {
+        err: err instanceof Error ? err.message : String(err)
+      })
+      return { ok: false, reason: 'io', error: '移动失败，请重试' }
+    }
+  }
+)
+
+/**
+ * `fs:entryProps`（2026-12 docs/69 §4.3，取舍 D9）：取钉选目录里**一个条目**的
+ * 文件系统属性（属性弹窗的数据源）。
+ *
+ * 为什么不给 `FsEntry` 加字段：列目录 IPC 的负载会变重（2000 条 × 每层），
+ * 而属性是"点开弹窗才要"的低频数据。守卫与 `fs:entryThumb` 同款：
+ * id 白名单（`resolvePinnedRootById`）+ `resolveWithinPinRoot` 逐段校验 + `validateEntryName`。
+ *
+ * - 一次 `statSync` 拿 `birthtimeMs` / `mtimeMs` / `size` / `isDir` + `absPath`；
+ * - **图片类**（`IMAGE_FILE_EXTS`）额外读文件头探测像素宽高（`readHeadForSize`：
+ *   64KB 起步、JPEG 才升级到 1MB 重试一次），**零像素解码**；读不出**静默省略** w/h
+ *   （弹窗那一行显示"—"，不为它打断用户）；
+ * - **目录不探测尺寸**（目录没有"像素尺寸"这个概念）；
+ * - ⚠️ `absPath` 纪律：只给弹窗展示与「复制路径」用，**不进 store / 不进渲染层持久化状态**；
+ * - 全程 try/catch，**永不 reject**（`{ok:false, error:中文单行}`）。
+ */
+ipcMain.handle(
+  IPC.fsEntryProps,
+  async (_e, input: FsEntryPropsInput): Promise<FsEntryPropsResult> => {
+    try {
+      const pinId = typeof input?.pinId === 'string' ? input.pinId : ''
+      const dirRel = typeof input?.dirRel === 'string' ? input.dirRel : ''
+      const name = typeof input?.name === 'string' ? input.name : ''
+      const root = resolvePinnedRootById(pinId)
+      if (!root.ok) return { ok: false, error: root.error }
+      const guard = resolveEntryPath(root.absPath, dirRel, name)
+      if (!guard.ok) {
+        logWarn('ipc:guard', { channel: 'fsEntryProps', reason: 'guard' })
+        return { ok: false, error: guard.error }
+      }
+      let st
+      try {
+        st = statSync(guard.absPath)
+      } catch {
+        return { ok: false, error: '条目不存在或已被移动' }
+      }
+      const isDir = st.isDirectory()
+      const result: FsEntryPropsResult = {
+        ok: true,
+        absPath: guard.absPath,
+        isDir,
+        mtimeMs: st.mtimeMs
+      }
+      // birthtime 在非 NTFS（网络盘 / FAT32）可能是 0 或等于 mtime —— 原样给，
+      // 由弹窗决定要不要显示（"缺失显示—"是弹窗的活，主进程不猜）。
+      if (typeof st.birthtimeMs === 'number' && Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0) {
+        result.birthtimeMs = st.birthtimeMs
+      }
+      if (!isDir) {
+        result.size = st.size
+        // 图片类才读头探测（.skp / .zip 等连 IO 都不做，避免白读几百 MB）
+        const ext = path.extname(name).slice(1).toLowerCase()
+        if (isImageFileExt(ext)) {
+          try {
+            const size = await readHeadForSize(guard.absPath, ext)
+            if (size) {
+              result.width = size.w
+              result.height = size.h
+            }
+          } catch {
+            /* 静默：读不到尺寸就不显示这一行，不为它打断用户 */
+          }
+        }
+      }
+      return result
+    } catch (err) {
+      logError('fs:entryProps-failed', { err: err instanceof Error ? err.message : String(err) })
+      return { ok: false, error: '读取属性失败，请重试' }
+    }
+  }
+)
 
 /**
  * `fs:trashEntries`（浏览器 v2，docs/61 A9 批注：删除 = 回收站化）：
@@ -3373,6 +3505,135 @@ ipcMain.on(IPC.dragStart, (event, filePath: string, thumbName?: string | null, c
   })
   // 同理同步冲刷：保证 returned 也落盘，"只有 before 没有 returned" 才是可靠结论
   flushLogsSync()
+})
+
+/**
+ * `drag:startPin`（2026-12 docs/69 §3.2，取舍 D1）：**钉选条目**拖出到外部软件。
+ *
+ * ## 为什么必须新开一条通道，不能复用 `drag:start`
+ *
+ * 上面那条 `drag:start` 的第一步守卫是 `isWithinRoot(settings.libraryDir, abs)` ——
+ * 它只认**素材库根**内的路径，而钉选目录是用户自己的文件夹，不在库内，会被直接拒掉。
+ * 所以钉选拖出必须另开一条，且**守卫口径与钉选写通道完全同源**（docs/61 铁律）：
+ * 渲染层只传 `{pinId, dirRel, name}`，主进程按 id 白名单自己解析绝对路径 ——
+ * **绝不接受渲染层传来的绝对路径**（否则被注入的渲染层可以让主进程拖出任意文件）。
+ *
+ * ## 为什么是 `ipcMain.on` 不是 `handle`
+ *
+ * `webContents.startDrag` 要在 dragstart 的**同步段**发起（同 `drag:start` 的理由）：
+ * 异步发起时拖拽手势早已结束，`startDrag` 无效。所以这条通道没有返回值，
+ * 失败只记日志。
+ *
+ * ## 防崩溃时序（docs/69 §8.1 + `dragOut.ts` 文件头的 2026-10 事故）
+ *
+ * 渲染层调用方的 `ev.preventDefault()` 必须是 dragstart **第一步**（掐死 HTML5 会话，
+ * 场上只剩主进程这一次 OLE 拖拽）；若保留 HTML5 会话再调 `startDrag`，两者会重入
+ * `DoDragDrop` → Windows 原生崩溃。崩溃症状很隐蔽：**日志只有 `drag:startPin`
+ * 没有 `drag:startPin:returned`** —— 所以这两条埋点 + `flushLogsSync` 是取证关键，
+ * 一条都不能省。
+ *
+ * 图标：v1.4 **不为钉选条目预热拖拽卡片位图**（`cardPng` 恒 `null`），主进程走
+ * `resolveDragIcon(null)` 内嵌兜底 → `guardDragIconPath` 三级自验降级，
+ * **绝不因没预热就拖不动**（与 `dragCard.ts` 的失败语义同款）。
+ */
+ipcMain.on(IPC.dragStartPin, (event, input: DragStartPinInput | null, cardPng?: Uint8Array | null) => {
+  try {
+    const pinId = typeof input?.pinId === 'string' ? input.pinId : ''
+    const dirRel = typeof input?.dirRel === 'string' ? input.dirRel : ''
+    const name = typeof input?.name === 'string' ? input.name : ''
+    if (!name) {
+      logWarn('drag:startPin:empty-name')
+      return
+    }
+    // G-P1：pin 白名单（渲染层只给 id，绝对路径由主进程解析）
+    const root = resolvePinnedRootById(pinId)
+    if (!root.ok) {
+      logWarn('drag:startPin:rejected-unknown-pin', { pinId })
+      return
+    }
+    // G-P2：目录 + 单段名逐段校验（`..` 穿越 / 绝对路径注入 / 盘符切换全拒）
+    const guard = resolveEntryPath(root.absPath, dirRel, name)
+    if (!guard.ok) {
+      logWarn('ipc:guard', { channel: 'dragStartPin', reason: 'guard' })
+      return
+    }
+    const abs = guard.absPath
+    // G-P3：条目必须真的存在（拖拽手势发起时文件可能已被移走）
+    if (!existsSync(abs)) {
+      logWarn('drag:startPin:rejected-missing', { abs })
+      return
+    }
+
+    const startedAt = Date.now()
+    // 埋点 ①：native drag 之前的现场（图标三级降级的输入全记下来，崩溃取证靠它）
+    const card = resolveDragCard(cardPng)
+    let icon = card ?? resolveDragIcon(null)
+    logInfo('drag:startPin', {
+      abs,
+      fileName: path.basename(abs),
+      ext: path.extname(abs).toLowerCase(),
+      sizeBytes: sizeBytesOrNull(abs),
+      pinId,
+      dirRel,
+      cardBytes: cardPng instanceof Uint8Array ? cardPng.byteLength : 0,
+      iconKind: icon.kind,
+      iconExists: icon.exists,
+      iconPath: icon.path,
+      senderId: event.sender?.id ?? null
+    })
+    // ⚠️ 必须**同步冲刷**（同 `drag:start` 的理由）：`startDrag` 同步进入 native 拖拽
+    // 循环，若进程崩在 native 内部，事件循环再也不转，排队中的日志永远写不进磁盘。
+    flushLogsSync()
+
+    // 图标自验降级（照抄 `drag:start` 的 0.8.3 三级兜底：card → thumb → 内嵌）。
+    // 杀软瞬时锁读空 PNG 会让 `startDrag` 在 native 内部 throw，所以先自己读一遍。
+    //
+    // ⚠️ 局部名故意叫 `pinDragIconDeps` 而**不是** `dragIconDeps`：
+    // `tests/dragStartCrashGuard.test.ts` 用正则 `guardDragIconPath\(icon\.icon, dragIconDeps\)`
+    // 数「0.8.3 那道 P0 崩溃防线被改回 throw」——它钉死了 `drag:start` 里的**两处**调用。
+    // 钉选拖出复用同一套降级逻辑但属于新通道，同名会让那个计数从 2 变 3 而误报红。
+    // 改这里之前请先读那条测试（它不在本次变更文件集里，是既有防线）。
+    const pinDragIconDeps = {
+      loadFromPath: (p: string) => nativeImage.createFromPath(p),
+      isEmpty: (img: NativeImage) => img.isEmpty(),
+      makeEmbedded: (): NativeImage =>
+        nativeImage.createFromBuffer(Buffer.from(EMBEDDED_DRAG_ICON_BASE64, 'base64'))
+    }
+    let guard2 = guardDragIconPath(icon.icon, pinDragIconDeps)
+    if (guard2.degraded) {
+      logWarn('drag:icon-missing', { kind: icon.kind, path: icon.path, reason: guard2.reason })
+      // 钉选条目没有预热卡片，也没有缩略图文件名可用 → 直接降内嵌图
+      icon = { ...icon, icon: guard2.icon, kind: 'embedded', path: null, exists: false }
+    }
+
+    // 最后防线：即便如此 native 层仍拒绝发起，也只记日志返回，绝不抛成 uncaughtException
+    try {
+      event.sender.startDrag({ file: abs, icon: icon.icon })
+    } catch (err) {
+      logWarn('drag:startPin:throw', {
+        abs,
+        iconKind: icon.kind,
+        error: err instanceof Error ? err.message : String(err)
+      })
+      flushLogsSync()
+      return
+    }
+
+    // 埋点 ②：native 调用已返回。**只有 ① 没有 ② = 崩在 native 内部**（重入 DoDragDrop
+    // 或图标加载失败），这是 docs/69 §3.3 那条裁定的取证依据，不能省。
+    logInfo('drag:startPin:returned', {
+      abs,
+      iconKind: icon.kind,
+      elapsedMs: Date.now() - startedAt
+    })
+    flushLogsSync()
+  } catch (err) {
+    // 兜底：本 handler **永不抛**（抛出去就是 uncaughtException）
+    logWarn('drag:startPin:unexpected', {
+      error: err instanceof Error ? err.message : String(err)
+    })
+    flushLogsSync()
+  }
 })
 
 ipcMain.handle(IPC.thumbEnsure, (_e, id: string, coverAbs: string | null) =>

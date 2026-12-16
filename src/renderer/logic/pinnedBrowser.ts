@@ -57,7 +57,9 @@ export const PINNED_SORT_KEY_LABEL: Record<PinnedSortKey, string> = {
   name: '名称',
   mtime: '修改时间',
   size: '大小',
-  kind: '类型'
+  kind: '类型',
+  /** 2026-12 docs/69 §2.2：用户拖拽出来的手动顺序（数据在 `Settings.pinnedEntryOrder`） */
+  custom: '自定义'
 }
 
 /* ────────────────────────────────────────────────────────────────────────────
@@ -111,9 +113,63 @@ export function comparePinnedEntries(
   }
 }
 
-/** 排序一份条目（返回新数组，不修改入参 —— 调用方可放心放进 useMemo 依赖） */
-export function sortPinnedEntries(entries: readonly FsEntry[], prefs: PinnedViewPrefs): FsEntry[] {
-  return [...entries].sort((a, b) => comparePinnedEntries(a, b, prefs.sortKey, prefs.sortDir))
+/**
+ * 排序一份条目（返回新数组，不修改入参 —— 调用方可放心放进 useMemo 依赖）。
+ *
+ * @param customOrder `sortKey === 'custom'` 时的手动顺序（条目名数组，来自
+ *   `Settings.pinnedEntryOrder`；缺 / 脏的条目按 §2.4 幽灵条目规则处理）。
+ *   **可选参数** —— 老调用零改动（其它排序档完全不读它）。
+ */
+export function sortPinnedEntries(
+  entries: readonly FsEntry[],
+  prefs: PinnedViewPrefs,
+  customOrder?: readonly string[]
+): FsEntry[] {
+  if (prefs.sortKey !== 'custom') {
+    return [...entries].sort((a, b) => comparePinnedEntries(a, b, prefs.sortKey, prefs.sortDir))
+  }
+  return applyCustomOrder(entries, customOrder ?? [])
+}
+
+/**
+ * 自定义顺序的纯函数应用（docs/69 §2.3/§2.4 的"幽灵条目"规则）。返回新数组，永不抛错。
+ *
+ * 1. 按 `customOrder` 的顺序排（存在的条目）；
+ * 2. `customOrder` 里没有的条目（**新增文件**）→ **追加到末尾**，且目录组 / 文件组
+ *    **各自**内部追加（用户拍板 1c：新文件不插队，与 Eagle / 资源管理器一致）；
+ * 3. `customOrder` 里有但 `entries` 里没有的（**已删除** / **已重命名**的旧名）→
+ *    自然被过滤，不报错（重命名 = "删一个 + 增一个"，新名字追加到末尾，可接受的代价）；
+ * 4. **目录恒在文件前**（与 `comparePinnedEntries` 同款铁律，取舍 D12）—— 自定义顺序
+ *    只在目录组内 / 文件组内各自生效，`sortDir` 在自定义档**无意义**（没有升降序概念）。
+ *
+ * ⚠️ 顺序表里重复的名字不会造成问题：rank 查表只认第一次出现的位置（与
+ * `normalizeEntryOrder` 的去重同口径）。
+ */
+export function applyCustomOrder(
+  entries: readonly FsEntry[],
+  customOrder: readonly string[]
+): FsEntry[] {
+  const rank = new Map<string, number>()
+  const order = Array.isArray(customOrder) ? customOrder : []
+  for (let i = 0; i < order.length; i += 1) {
+    const name = order[i]
+    if (typeof name !== 'string') continue
+    // 只记第一次出现（重复名以先出现的为准）
+    if (!rank.has(name)) rank.set(name, i)
+  }
+  const rankOf = (entry: FsEntry): number => {
+    const r = rank.get(entry.name)
+    // 顺序表里没有的条目（新增文件）→ 排到本组末尾：给一个远超任何合法 rank 的大数，
+    // 再靠"稳定排序保持 entries 原序"兜住它们之间的相对顺序
+    // （entries 已由主进程按名称排过，所以新增条目之间仍是名称序）。
+    return r ?? Number.MAX_SAFE_INTEGER
+  }
+  // 稳定排序：同 rank（= 都不在顺序表里）的条目保持 entries 原序；
+  // 目录恒在前这条铁律用 `isDir` 优先比较，**不受** rank / 原序影响。
+  return [...entries].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+    return rankOf(a) - rankOf(b)
+  })
 }
 
 /* ────────────────────────────────────────────────────────────────────────────

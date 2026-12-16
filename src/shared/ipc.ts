@@ -632,9 +632,13 @@ export const IPC = {
    * ③ 失败语义 —— 内移失败的唯一合理原因是"目标已存在同名"或"权限"，不需要空间预检回退。
    *
    * 入参 `FsMoveEntriesInPinInput`（`pinId` + `fromDirRel` + `toEntryName` + `names`）；
-   * 目标目录由主进程**自己拼**（`fromDirRel` + `toEntryName`），**不接受渲染层拼好的路径**
-   * （防注入）。守卫链见 `main/pinnedMove.ts`：id 白名单 → 逐段越界校验 → 单段名合法 →
-   * 目标存在且是目录 → 重名**整条拒**（U4，不自动改名）→ `renameSync`。
+   * 目标目录由主进程**自己拼**（`toDirRel = fromDirRel === '' ? name : fromDirRel + '/' + name`，
+   * 即 `toEntryName` 是**源目录里的某个子夹名**），**不接受渲染层拼好的路径**（防注入）。
+   * 守卫链见 `main/pinnedMove.ts`：id 白名单 → 逐段越界校验 → 单段名合法（G-M4）→
+   * 目标存在且是目录（G-M5）→ 逐条名单校验（G-M6）→ 重名**整条拒**（U4，G-M7）→
+   * `renameSync`（G-M8 同路径兜底）。
+   * 不需要额外的「祖先环守卫」：上面的拼法让目标恒为源的**直接子夹或父目录**，
+   * 而 G-M4 只收单段名（含分隔符即拒），所以「拖进自己的深层子孙目录」在构造层面不可达。
    * 返回 `FsMoveEntriesInPinResult`：**部分失败不整批失败**，**永不 reject**。
    */
   fsMoveEntriesInPin: 'fs:moveEntriesInPin',
@@ -902,9 +906,11 @@ export type FsCancelCopyBatchResult = { ok: true } | FsWriteFailure
 /**
  * `fs:moveEntriesInPin` 入参（应用内拖拽「拖进子夹」）。
  *
- * ⚠️ **目标目录只传子夹名**（`toEntryName`），不传拼好的路径：主进程自己用
- * `fromDirRel + '/' + toEntryName` 拼，再逐段过 `resolveWithinPinRoot`
- * （防注入，docs/69 §1.4 G3）。`fromDirRel` / `toEntryName` 都空串 = 钉选根。
+ * ⚠️ **目标只传子夹名**（`toEntryName`），不传拼好的路径：主进程自己拼
+ * `fromDirRel === '' ? name : fromDirRel + '/' + toEntryName`，再逐段过
+ * `resolveWithinPinRoot`（防注入，docs/69 §1.4 G3）。
+ * `fromDirRel` 空串 = 钉选根；`toEntryName` 空串 = 目标就是**源目录的父目录**
+ * （"从子目录挪回上一层"）。
  *
  * `names` 是**单段条目名**（不是绝对路径）—— 与所有钉选写通道同口径：
  * 渲染层不知道钉选根在哪，按名字传，主进程按 id 白名单解析。
@@ -913,7 +919,13 @@ export interface FsMoveEntriesInPinInput {
   pinId: string
   /** 源所在目录（相对钉选根，posix；`''` = 钉选根） */
   fromDirRel: string
-  /** 目标子夹名（单段；`''` = 目标就是钉选根。主进程校验它存在且是目录） */
+  /**
+   * 目标**子夹**名（单段；`''` = 目标就是源目录的父目录）。
+   * 渲染层 `decideInternalDrop` 的 `into-dir` 目标就是"当前层列表里的某个目录条目"，
+   * 所以这里收的正是那个条目名；主进程用它拼 `fromDirRel + '/' + name` 得到目标目录。
+   * ⚠️ 只收**单段名**（不得含 `/` `\`）——主进程 G-M4 会整批拒。因此目标恒为源的
+   * 直接子夹或父目录，「拖进自己的子孙目录」在构造层面不可达（无需祖先环守卫）。
+   */
   toEntryName: string
   /** 要移动的条目名（单段；一次拖多个 = 多条。主进程逐条校验，部分失败不整批失败） */
   names: readonly string[]
