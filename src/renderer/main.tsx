@@ -2,11 +2,15 @@ import React from 'react'
 import { createRoot } from 'react-dom/client'
 import App from './App'
 import { ErrorBoundary } from './components/ErrorBoundary'
+import { LicenseGate } from './components/LicenseGate'
 import './styles.css'
 import { installRendererLogHooks } from './logic/rendererLog'
 import { installEscProbe } from './logic/escLayer'
 import { startAutoCheck } from './logic/updateState'
 import { startSizeBackfill } from './logic/sizeBackfill'
+// DEV 假数据注入（小红书宣传截图专用）：模块内部 `import.meta.env.DEV` 守卫，
+// 生产构建整段 tree-shake。副作用只有一个：DEV 下挂 `window.__injectDevAssets`。
+import './logic/devAssets'
 
 // 渲染侧错误转发（2026-10 闪退取证）：把 `window.onerror` / `unhandledrejection`
 // 转给主进程落 `[renderer]` 日志 —— 渲染进程崩掉时控制台是看不到的，只有落盘才留得下。
@@ -56,7 +60,9 @@ startAutoCheck()
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <LicenseGate>
+        <App />
+      </LicenseGate>
     </ErrorBoundary>
   </React.StrictMode>
 )

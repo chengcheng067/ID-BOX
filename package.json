@@ -19,6 +19,7 @@
     "package": "npm run build && electron-builder --win nsis -c.directories.output=release"
   },
   "dependencies": {
+    "@tencent-ai/workbuddy-cloud-sdk": "^0.1.4-dev.7a7e653.202612091055",
     "adm-zip": "^0.5.16",
     "archiver": "^7.0.1",
     "archiver-utils": "^5.0.2",
@@ -36,9 +37,9 @@
   "devDependencies": {
     "@types/adm-zip": "^0.5.7",
     "@types/react": "^18.3.5",
-    "@types/yauzl": "^2.10.3",
     "@types/react-dom": "^18.3.0",
     "@types/three": "^0.186.0",
+    "@types/yauzl": "^2.10.3",
     "@vitejs/plugin-react": "^4.3.1",
     "autoprefixer": "^10.4.20",
     "electron": "^33.4.11",

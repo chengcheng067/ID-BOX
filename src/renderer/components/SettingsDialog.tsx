@@ -94,6 +94,9 @@ import { isUnclassified } from '../logic/triageFlow'
 import donateQr from '../assets/brand/donate-qr.png'
 import contactQr from '../assets/brand/contact-qr.png'
 import brandMark from '../assets/brand/mark.png'
+// 授权状态与解绑（v1.4，2026-12-16）：解绑入口放「关于」页 —— 低频、且用户找不到时
+// 会以为要重装系统。IPC 通道 `license:unbind` 早已接通，这里只补渲染层入口。
+import type { LicenseStateResult } from '../../shared/ipc'
 
 // 自动检查在渲染进程入口 `main.tsx` 触发（不要依赖本文件的 import 时机：
 // 设置弹窗一旦改成 `lazy()`，放在这里的模块副作用会静默失效）。
@@ -1506,6 +1509,18 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const updateInfo = useUpdateState()
   const updateChecking = useUpdateChecking()
   /**
+   * 授权状态（v1.4）：打开设置时读一次本地状态（**不联网** —— 主进程 `localState()`
+   * 只读凭证 + 验签，避免每次开设置都打后端）。
+   *
+   * ⚠️ 这里**不**在弹窗打开期间主动刷新：授权可能在别处变化（比如另一台机器解绑了），
+   * 但那种情况下用户重启应用就会看到门禁，设置页不承担实时同步职责。
+   */
+  const [license, setLicense] = useState<LicenseStateResult | null>(null)
+  /** 解绑确认弹窗开关（解绑会释放一个设备名额，是不可逆动作，必须二次确认） */
+  const [unbindOpen, setUnbindOpen] = useState(false)
+  const [unbindBusy, setUnbindBusy] = useState(false)
+  const [unbindError, setUnbindError] = useState('')
+  /**
    * 内容区底部「还有内容」渐隐条（2026-10-21 走查 P2⑦）。
    *
    * 现象：设置弹窗固定 560px 高，数据/高级 tab 的内容比可视区高，最后一行正好被
@@ -1709,6 +1724,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
     void window.modvault.sevenZipPath().then(setSevenZip)
     void window.modvault.thumbStats().then(setThumbStat).catch(() => undefined)
     void window.modvault.getAppVersion().then(setVersion).catch(() => undefined)
+    // 授权状态（v1.4）：只读本地凭证，不联网（见 state 声明处的注释）
+    void window.modvault.licenseState().then(setLicense).catch(() => setLicense(null))
     // 诊断日志：打开设置时读一次目录 / 文件数 / 总大小（不 watch 文件系统）
     void window.modvault.logStats().then(setLogStat).catch(() => undefined)
     // 打开设置即刷新一次「待合并数量」（只读探测，不搬任何文件）
@@ -3861,6 +3878,40 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         />
       </SettingsCard>
 
+      {/* 授权（v1.4，2026-12-16）：只显示状态 + 解绑入口。
+          为什么不做成"设备管理"列表：一码最多绑 2 台，列表意义不大，
+          且渲染层拿不到设备明细（后端 RPC 只回 device_count）。 */}
+      {license && license.state === 'activated' && (
+        <SettingsCard
+          title="授权"
+          note="一个激活码最多可同时绑定 2 台电脑。换机或重装前请先解绑，否则名额会被旧设备占着。"
+        >
+          <SettingsRow
+            title="本机已激活"
+            desc={
+              license.maskedCode
+                ? `激活码 ${license.maskedCode} · 最多可绑定 2 台设备`
+                : '最多可绑定 2 台设备'
+            }
+            actions={
+              <div className="flex items-center gap-2">
+                <StatusBadge tone="ok">已授权</StatusBadge>
+                <button
+                  className="btn !px-2.5 !py-1 text-[12px]"
+                  onClick={() => {
+                    setUnbindError('')
+                    setUnbindOpen(true)
+                  }}
+                  title="释放本机占用的名额（换机 / 重装前用）"
+                >
+                  解绑本机
+                </button>
+              </div>
+            }
+          />
+        </SettingsCard>
+      )}
+
       <div className="grid grid-cols-2 gap-[13px]">
         <SupportCard
           title="赞赏支持"
@@ -4489,6 +4540,55 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
               </button>
             </div>
           )}
+        </Modal>
+      )}
+
+      {/* 解绑本机确认弹窗（v1.4）：解绑会**立刻**释放本机占用的设备名额，
+          且需要联网（后端 RPC）。所以文案必须写清"解绑后要用得重新激活"。 */}
+      {unbindOpen && (
+        <Modal title="解绑本机" onClose={() => !unbindBusy && setUnbindOpen(false)} width="max-w-md">
+          <p className="text-[13px] leading-relaxed">
+            将把<span className="font-semibold text-danger">本机</span>从激活码的设备名额里移除。
+          </p>
+          <p className="mt-2 text-[12px] leading-relaxed text-muted">
+            解绑后需要重新输入激活码才能继续使用；另一台已绑定的设备不受影响。
+            换机、重装系统或准备把名额让给别的电脑时才需要这一步。
+          </p>
+          {unbindError && (
+            <p className="mt-3 rounded-lg bg-danger-tint px-3 py-2 text-[12.5px] text-danger">
+              {unbindError}
+            </p>
+          )}
+          <div className="mt-4 flex justify-end gap-2">
+            <button className="btn" onClick={() => setUnbindOpen(false)} disabled={unbindBusy}>
+              取消
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={unbindBusy}
+              onClick={async () => {
+                setUnbindBusy(true)
+                setUnbindError('')
+                try {
+                  const r = await window.modvault.licenseUnbind()
+                  setLicense(r)
+                  if (r.state === 'not_activated') {
+                    // 解绑成功 → 关弹窗，刷新门禁（本地凭证已删，下次启动会要求激活）
+                    setUnbindOpen(false)
+                    useVault.setState({ notice: '已解绑本机，下次启动需要重新激活' })
+                  } else {
+                    setUnbindError(r.message || '解绑失败，请确认网络后重试')
+                  }
+                } catch {
+                  setUnbindError('网络异常，请检查网络连接后重试')
+                } finally {
+                  setUnbindBusy(false)
+                }
+              }}
+            >
+              {unbindBusy ? '解绑中…' : '确认解绑'}
+            </button>
+          </div>
         </Modal>
       )}
     </div>

@@ -1081,3 +1081,106 @@
 [data-drop-hover='1'][data-pin-entry='1'] {
   border-radius: 8px;
 }
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * 激活门禁（v1.4 LicenseGate，2026-12-16 用户要求"重新设计 + 合理动效"）
+ *
+ * 动效清单（全部 180–320ms，克制、不抢戏）：
+ * ① 卡片入场：淡入 + 上浮 8px（一次性，320ms ease-out）；
+ * ② 品牌区与表单错峰入场：品牌先、表单后 80ms（层次感）；
+ * ③ 激活失败：整卡水平 shake（420ms），与错误文案同步出现；
+ * ④ 激活成功：卡片淡出 240ms 后再放行 children（避免硬切）。
+ *
+ * 颜色全部走既有 token（--accent / --surface-card / --text-*），不引入新色值。
+ * 深色主题自动适配（token 有两套档），本段不写任何 dark: 变体。
+ * ──────────────────────────────────────────────────────────────────────────── */
+@keyframes license-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes license-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes license-shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-6px);
+  }
+  40% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(2px);
+  }
+}
+@keyframes license-card-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+}
+
+.license-card {
+  animation: license-card-in 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.license-card-brand {
+  animation: license-fade-up 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.license-card-form {
+  /* 比品牌区晚 80ms：两段错峰，读起来是"先看到是谁，再看到要做什么" */
+  animation: license-fade-up 300ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
+}
+.license-card-error {
+  animation: license-shake 420ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+.license-card-leaving {
+  animation: license-card-out 240ms ease-in both;
+}
+
+/* 输入框聚焦：外扩一圈 accent 柔光（比纯 outline 更像 macOS 原生控件） */
+.license-input {
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease,
+    background-color 160ms ease;
+}
+.license-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+  outline: none;
+}
+
+/* 尊重系统的「减弱动态效果」：只留颜色过渡，去掉位移与 shake */
+@media (prefers-reduced-motion: reduce) {
+  .license-card,
+  .license-card-brand,
+  .license-card-form,
+  .license-card-error,
+  .license-card-leaving {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+  }
+}

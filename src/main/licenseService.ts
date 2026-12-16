@@ -1,0 +1,300 @@
+/**
+ * 授权服务接线层 —— 把 license.ts（纯逻辑）+ licenseFingerprint.ts（指纹）
+ * + WorkBuddy SDK + 磁盘凭证 串成可用的主进程服务。
+ *
+ * 职责：
+ * 1. 启动时：读凭证 → 采指纹 → 联网心跳 → 判定 → 落盘/锁定
+ * 2. 激活：输码 → 采指纹 → 调后端 activate → 落盘凭证
+ * 3. 解绑：调后端 unbind → 删本地凭证
+ * 4. IPC：暴露 license:getState / license:activate / license:unbind 给渲染层
+ *
+ * 工程纪律同 updateCheck.ts：永不抛异常、依赖可注入、单测不碰真实后端。
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { app } from 'electron'
+import { createHash } from 'node:crypto'
+import { execSync } from 'node:child_process'
+import { createWorkBuddyCloud } from '@tencent-ai/workbuddy-cloud-sdk'
+import { collectFingerprint, type CommandRunner } from './licenseFingerprint'
+import {
+  decideLicense,
+  lockMessage,
+  refreshCredential,
+  verifyCredential,
+  type LicenseCredential,
+  type LicenseDecision,
+  type LicenseRpcClient,
+  type LicenseRpcResult
+} from './license'
+
+// ── 后端配置（publicConfig，激活时由 WorkBuddy 分配） ─────────────
+
+const PUBLIC_CONFIG = {
+  endpoint: 'https://idbox.app.workbuddy.host',
+  publishableKey: 'wbpk_tXw84PWpyL4izJsB2zhIeV_gkHAxhIXL2pWjIdLRChGXVZiGTkwyrk1'
+}
+
+// ── 命令执行器（生产实现） ─────────────────────────────────────
+
+const runCommand: CommandRunner = (cmd, args) => {
+  try {
+    const out = execSync(`${cmd} ${args.join(' ')}`, {
+      encoding: 'utf-8',
+      timeout: 5000,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore']
+    })
+    return out
+  } catch {
+    return null
+  }
+}
+
+// ── SDK client（懒初始化，单例） ─────────────────────────────
+
+let cloudClient: LicenseRpcClient | null = null
+
+function getCloud(): LicenseRpcClient {
+  if (!cloudClient) {
+    const cloud = createWorkBuddyCloud(PUBLIC_CONFIG)
+    cloudClient = cloud as unknown as LicenseRpcClient
+  }
+  return cloudClient
+}
+
+/** 暴露 SDK client 给 releaseService 复用（避免重复初始化） */
+export function getSdkClient(): LicenseRpcClient {
+  return getCloud()
+}
+
+// ── 凭证文件路径 ─────────────────────────────────────────────
+
+function credPath(): string {
+  return path.join(app.getPath('userData'), 'license.json')
+}
+
+function readCredential(): LicenseCredential | null {
+  try {
+    const raw = fs.readFileSync(credPath(), 'utf-8')
+    const parsed = JSON.parse(raw)
+    if (
+      typeof parsed?.code === 'string' &&
+      typeof parsed?.machineFp === 'string' &&
+      typeof parsed?.lastVerifiedAt === 'number' &&
+      typeof parsed?.sig === 'string'
+    ) {
+      return parsed as LicenseCredential
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function writeCredential(cred: LicenseCredential): void {
+  try {
+    fs.writeFileSync(credPath(), JSON.stringify(cred, null, 2), 'utf-8')
+  } catch {
+    // 落盘失败不阻断（内存里还有），下次启动重新验证
+  }
+}
+
+function deleteCredential(): void {
+  try {
+    fs.unlinkSync(credPath())
+  } catch {
+    // 文件不存在也无所谓
+  }
+}
+
+// ── 指纹采集（生产） ─────────────────────────────────────────
+
+function sha256(input: string): string {
+  return createHash('sha256').update(input).digest('hex')
+}
+
+function currentFingerprint() {
+  return collectFingerprint(runCommand, sha256)
+}
+
+// ── 核心服务 ─────────────────────────────────────────────
+
+export interface LicenseState {
+  /** 当前状态 */
+  state: 'activated' | 'locked' | 'offline_expired' | 'not_activated'
+  /** 原因（渲染层显示文案用） */
+  reason: string
+  /** 用户可见文案 */
+  message: string
+  /** 已绑定的激活码（脱敏：只显示前 4 位 + 后 4 位） */
+  maskedCode: string | null
+  /** 设备绑定数（从后端拿，失败为 null） */
+  deviceCount: number | null
+}
+
+/**
+ * 启动验证：读凭证 → 采指纹 → 联网心跳 → 判定。
+ * 这是 app.whenReady() 后、窗口创建前调用的入口。
+ */
+export async function startupVerify(): Promise<LicenseState> {
+  const cred = readCredential()
+  const fp = currentFingerprint()
+
+  // 指纹采集失败 → 无法验证，要求联网重新激活
+  if (!fp.fp) {
+    return lockedState('invalid_code', '无法采集本机指纹，请重新激活')
+  }
+
+  // 凭证里的指纹和当前不一致 → 硬件变了，要求重新激活
+  if (cred && cred.machineFp !== fp.fp) {
+    deleteCredential()
+    return { state: 'not_activated', reason: 'hardware_changed', message: '本机硬件已变更，请重新激活', maskedCode: null, deviceCount: null }
+  }
+
+  // 尝试联网心跳
+  let heartbeat: LicenseRpcResult | null = null
+  if (cred) {
+    try {
+      const { data, error } = await getCloud().database.rpc('idbox_heartbeat', {
+        p_code: cred.code,
+        p_machine_fp: fp.fp,
+        p_app_version: app.getVersion()
+      })
+      if (!error && data && typeof data === 'object') {
+        heartbeat = data as LicenseRpcResult
+      }
+    } catch {
+      // 网络失败 → heartbeat 保持 null，走宽限期判定
+    }
+  }
+
+  const decision = decideLicense(cred, Date.now(), heartbeat)
+
+  // 联网成功 → 刷新凭证落盘
+  if (decision.state === 'activated' && heartbeat) {
+    const newCred = refreshCredential(cred!.code, fp.fp, Date.now())
+    writeCredential(newCred)
+  }
+
+  return stateFromDecision(decision, cred)
+}
+
+/**
+ * 激活：输码 → 调后端 → 落盘凭证。
+ */
+export async function activate(code: string): Promise<LicenseState> {
+  const trimmed = code.trim()
+  if (!trimmed) return lockedState('invalid_code', '请输入激活码')
+
+  const fp = currentFingerprint()
+  if (!fp.fp) {
+    return lockedState('invalid_code', '无法采集本机指纹，请重试')
+  }
+
+  try {
+    const { data, error } = await getCloud().database.rpc('idbox_activate', {
+      p_code: trimmed,
+      p_machine_fp: fp.fp,
+      p_machine_label: fp.label,
+      p_app_version: app.getVersion()
+    })
+    if (error) {
+      return lockedState('invalid_code', '网络异常，请检查网络连接后重试')
+    }
+    const result = data as LicenseRpcResult
+    if (!result.ok) {
+      return lockedState(result.reason, lockMessage(result.reason))
+    }
+    // 激活成功 → 落盘凭证
+    const cred = refreshCredential(trimmed, fp.fp, Date.now())
+    writeCredential(cred)
+    return {
+      state: 'activated',
+      reason: 'ok',
+      message: '激活成功',
+      maskedCode: maskCode(trimmed),
+      deviceCount: null
+    }
+  } catch {
+    return lockedState('invalid_code', '网络异常，请检查网络连接后重试')
+  }
+}
+
+/**
+ * 解绑本机：调后端 → 删本地凭证。
+ */
+export async function unbind(): Promise<LicenseState> {
+  const cred = readCredential()
+  if (!cred) {
+    return { state: 'not_activated', reason: 'not_activated', message: '当前未激活', maskedCode: null, deviceCount: null }
+  }
+
+  const fp = currentFingerprint()
+  try {
+    const { data, error } = await getCloud().database.rpc('idbox_unbind', {
+      p_code: cred.code,
+      p_machine_fp: fp.fp || cred.machineFp
+    })
+    if (error) {
+      return lockedState('invalid_code', '网络异常，请检查网络连接后重试')
+    }
+    const result = data as LicenseRpcResult
+    if (!result.ok) {
+      return lockedState(result.reason, lockMessage(result.reason))
+    }
+    // 解绑成功 → 删本地凭证
+    deleteCredential()
+    return { state: 'not_activated', reason: 'unbound', message: '已解绑本机，请重新激活', maskedCode: null, deviceCount: null }
+  } catch {
+    return lockedState('invalid_code', '网络异常，请检查网络连接后重试')
+  }
+}
+
+/**
+ * 查询当前状态（不联网，只读本地凭证 + 签名校验）。
+ * 渲染层打开设置页时用，避免每次开设置都打后端。
+ */
+export function localState(): LicenseState {
+  const cred = readCredential()
+  if (!cred) {
+    return { state: 'not_activated', reason: 'not_activated', message: '未激活', maskedCode: null, deviceCount: null }
+  }
+  if (!verifyCredential(cred)) {
+    return lockedState('invalid_code', '授权凭证异常，请联网重新验证')
+  }
+  const decision = decideLicense(cred, Date.now(), null)
+  return stateFromDecision(decision, cred)
+}
+
+// ── 辅助 ─────────────────────────────────────────────
+
+function stateFromDecision(decision: LicenseDecision, cred: LicenseCredential | null): LicenseState {
+  const masked = cred ? maskCode(cred.code) : null
+  switch (decision.state) {
+    case 'activated':
+      return {
+        state: 'activated',
+        reason: decision.reason,
+        message: decision.reason === 'grace' ? '离线宽限期内，可正常使用' : '已激活',
+        maskedCode: masked,
+        deviceCount: null
+      }
+    case 'locked':
+      return lockedState(decision.reason, lockMessage(decision.reason), masked)
+    case 'offline_expired':
+      return lockedState('grace_expired', lockMessage('grace_expired'), masked)
+    case 'not_activated':
+      return { state: 'not_activated', reason: 'not_activated', message: '未激活', maskedCode: null, deviceCount: null }
+  }
+}
+
+function lockedState(reason: string, message: string, masked: string | null = null): LicenseState {
+  return { state: 'locked', reason, message, maskedCode: masked, deviceCount: null }
+}
+
+function maskCode(code: string): string {
+  if (code.length <= 8) return code
+  return `${code.slice(0, 4)}…${code.slice(-4)}`
+}
