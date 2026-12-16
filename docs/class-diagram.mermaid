@@ -1,131 +1,201 @@
-%% docs/12 §8 — 材质球调参持久化 + 缓存键扩展
-%% 实线 = 既有；虚线/标注 = 本次设计新增（未实现）
+%% docs/69 — 拖放增强（应用内拖动 / 拖出到外部）+ 排序「自定义」档 + 右键「属性」
+%% 实线 = 既有类型/函数；虚线标注「新增」= 本批设计新增（未实现）
+%% （历史：docs/12 §8 材质球调参的类图已被本图取代；那份的要点已并入 §4.4 素材库属性弹窗的字段表）
 classDiagram
-    class BallParamScales {
-        +number roughness
-        +number bump
-        +number uv
-    }
-
-    class ballParams_shared["ballParams (shared/ballParams.ts — 新增)"] {
-        +DEFAULT_PARAM_SCALES: BallParamScales
-        +clampScale(v: number): number
-        +clampUv(v: number): number
-        +normalizeParams(p?: BallParamScales): BallParamScales
-        +paramsKey(p: BallParamScales): string
-        +isDefaultParams(p: BallParamScales): boolean
-        +resolveRenderParams(asset: Asset): BallParamScales
-        +fnv1a(s: string): string
-        +ballHash(slots: BallSlots, params: BallParamScales): string
-        +ballThumbName(assetId: string, slots: BallSlots, params?: BallParamScales): string
-    }
-
-    class Asset {
-        +string id
+    %% ────────── 既有：条目与偏好 ──────────
+    class FsEntry {
         +string name
-        +AssetKind kind
-        +string folder
-        +string relFolder
-        +string? cover
-        +CoverSource? coverSource
-        +string? thumbPath
-        +ThumbStatus? thumbStatus
-        +AssetFile[] files
-        +string? category1
-        +string? category2
-        +string[]? styles
-        +{name?,tags?}? materialMeta
-        +BallParamScales? renderParams <<新增>>
-        +string[] tags
-        +string note
-        +string dedupeKey
-        +number importedAt
-        +number updatedAt
+        +boolean isDir
+        +number? size
+        +number? mtimeMs
     }
 
-    class SaveBallThumbPayload {
-        +string assetId
-        +BallSlots slots
-        +string base64Jpeg
-        +BallParamScales? params <<新增>>
+    class PinnedViewPrefs {
+        +PinnedViewMode view
+        +PinnedSortKey sortKey
+        +PinnedSortDir sortDir
+        +PinnedGridSize gridSize
+    }
+    note for PinnedViewPrefs "新增：PinnedSortKey 加 'custom' 档\n（'name'|'mtime'|'size'|'kind'|'custom'）"
+
+    class PinnedViewPrefsMap {
+        <<Record pinId, PinnedViewPrefs>>
     }
 
-    class BallSlots {
-        +string? albedo
-        +string? normal
-        +string? roughness
-        +string? ao
-        +string? displacement
+    class Settings {
+        +PinnedViewPrefsMap pinnedViewPrefs
+        +PinnedEntryOrderMap pinnedEntryOrder
+        +string libraryDir
     }
 
-    class VaultDB {
-        +Table~Asset,string~ assets
-        +Table~IndexBackup,string~ backups
-        +version(1) assets: id,kind,source,importedAt,updatedAt,*tags,dedupeKey
-        +version(2) +suVersion,suMajor,folder,coverSource +backups
-        +version(3) +category1,category2,*styles
-        +version(4) <<可选·仅快照，renderParams 不进索引>>
+    %% ────────── 新增：手动顺序表（shared/pinnedEntryOrder.ts） ──────────
+    class PinnedEntryOrderMap {
+        <<新增 Record pinId, Record dirRel, string[]>>
+        +normalizePinnedEntryOrderMap(raw) PinnedEntryOrderMap
+        +normalizeEntryOrder(raw) string[]
+        +MAX_ORDER_DIRS_PER_PIN 64
+        +MAX_ORDER_ENTRIES_PER_DIR 2000
     }
 
-    class thumb_shared["thumb (shared/thumb.ts)"] {
-        +thumbSalt(input, len): string
-        +parseThumbFileName(name): ParsedThumbName|null
-        +isThumbOf(name, id): boolean
-        +matchThumbNames(names, id): string[]
-        +findOrphanThumbs(names, liveIds): string[]
+    %% ────────── 新增：内拖仲裁（renderer/logic/internalDrop.ts） ──────────
+    class InternalDragSource {
+        <<新增>>
+        +readonly string[] names
+        +string dirRel
     }
 
-    class main_ballThumb["main/ballThumb.ts"] {
-        +ballThumbFileName(assetId, slots, params?): string
-        +isValidBallAssetId(id): boolean
-        +validateBallJpegBase64(b64): boolean
-        +saveBallThumbBytes(assetId, slots, jpeg, thumbsRoot, params?): string|null
+    class InternalDropIntent {
+        <<新增 联合类型>>
+        into-dir: targetName + targetIsDir
+        reorder: insertBeforeName
+        none
     }
 
-    class main_thumb["main/thumb.ts"] {
-        +ensureThumb(id, coverAbs, opts): string|null
-        +deleteThumb(id): number
-        +pruneThumbs(liveIds): number
-        +clearThumbs(): number
-        +thumbAbsPath(name): string|null
-        +deleteOneThumb(id, name): boolean <<新增>>
+    class internalDropFn {
+        <<新增 纯函数>>
+        +decideInternalDrop(input) InternalDropIntent
+        +applyReorder(currentOrder, movedNames, insertBeforeName) string[]
     }
 
-    class store["store.ts (renderer)"] {
-        +ballSlotsOf(asset): MaterialSlots|null
-        +ballThumbIsFresh(asset): boolean
-        +enqueueBallThumb(asset): void
-        +renderBallThumbFor(asset): Promise~void~
-        +runBallQueue(): Promise~void~
-        +persistRenderParams(assetId, scales): Promise~void~ <<新增·防抖400ms>>
-        +commitAsset(set, updated): void
+    %% ────────── 既有排序逻辑（扩展） ──────────
+    class pinnedBrowserLogic {
+        <<logic/pinnedBrowser.ts>>
+        +sortPinnedEntries(entries, prefs, customOrder?) FsEntry[]
+        +applyCustomOrder(entries, customOrder) FsEntry[]
+        +comparePinnedEntries(a, b, sortKey, sortDir) number
+        +pinnedEntryMenuItems(targets, writeReady, actions, newTab) PinnedMenuItem[]
+        +pinnedBlankMenuItems(prefs, writeReady, actions) PinnedMenuItem[]
+        +formatSize(bytes) string
+        +formatTime(ms) string
+        +kindLabelOf(entry) string
+    }
+    note for pinnedBrowserLogic "扩展：sortPinnedEntries 第三参 customOrder（可选）\n新增 applyCustomOrder + PINNED_SORT_KEY_LABEL.custom\n菜单新增「属性」项 + MENU_ICON_INFO"
+
+    %% ────────── 新增：顺序写入桥 ──────────
+    class pinnedEntryOrderBridge {
+        <<新增 logic/pinnedEntryOrder.ts>>
+        +patchPinnedEntryOrder(pinId, dirRel, order) void
     }
 
-    class CustomRenderDialog {
-        +useState(scales) 初值 = resolveRenderParams(asset) <<改>>
-        +save(): Promise~void~
+    %% ────────── 既有：拖出防崩溃（dragOut 扩展） ──────────
+    class dragOutLogic {
+        <<logic/dragOut.ts>>
+        +beginSystemDrag(ev, label, abs, thumbName, startDrag) void
+        +beginSystemDragPin(ev, label, payload, startDrag) void
+        +markInternalDragOut(now) void
+        +isInternalDragOut(now, windowMs) boolean
+        +resetInternalDragOut() void
+    }
+    note for dragOutLogic "新增 beginSystemDragPin：同一套 preventDefault 时序，\n主进程通道换 drag:startPin（钉选目录不在库根内）"
+
+    %% ────────── 既有：拖放路由（零改动） ──────────
+    class dropRouteLogic {
+        <<logic/dropRoute.ts 零改动>>
+        +decideDrop(input) DropDecision
+        +describeDropTarget(target) DropTargetDescriptor
+        +readDroppedItems(dt, getPathForFile) DroppedItemFeature[]
     }
 
-    class MaterialBall {
-        +useState(scales) 初值 = resolveRenderParams(asset) <<改>>
-        +setParamScales(scales): void
-        +saveCover(): Promise~void~
-        +renderBallToJpeg(relFolder, slots, opts): Promise~Blob~
+    %% ────────── 新增 IPC 契约（shared/ipc.ts） ──────────
+    class FsMoveEntriesInPinInput {
+        <<新增>>
+        +string pinId
+        +string fromDirRel
+        +string toEntryName
+        +readonly string[] names
     }
 
-    ballParams_shared ..> BallParamScales : 定义
-    ballParams_shared ..> BallSlots : hash 输入
-    Asset o-- BallParamScales : renderParams?（每材质各存）
-    ballParams_shared ..> Asset : resolveRenderParams 回落 DEFAULT
-    VaultDB o-- Asset : Table
-    VaultDB ..> ballParams_shared : renderParams 不进索引（无 version4）
+    class FsEntryPropsInput {
+        <<新增>>
+        +string pinId
+        +string dirRel
+        +string name
+    }
 
-    main_ballThumb ..> ballParams_shared : 必须同源（消除层向违规）
-    store ..> ballParams_shared : ballThumbName / resolveRenderParams
-    store ..> main_thumb : deleteOneThumb（IPC thumb:deleteOne）
-    store ..> main_ballThumb : saveBallThumb（IPC thumb:saveBall）
-    store ..> thumb_shared : findOrphanThumbs 无法覆盖参数变体（缺陷）
-    main_thumb ..> thumb_shared : parseThumbFileName / matchThumbNames
-    CustomRenderDialog ..> ballParams_shared : 初值读回
-    MaterialBall ..> ballParams_shared : 初值读回
-    store ..> MaterialBall : renderBallToJpeg（必须补 params）
+    class FsEntryPropsResult {
+        <<新增>>
+        +boolean ok
+        +string absPath
+        +boolean isDir
+        +number? size
+        +number? birthtimeMs
+        +number? mtimeMs
+        +number? width
+        +number? height
+    }
+
+    class DragStartPinInput {
+        <<新增>>
+        +string pinId
+        +string dirRel
+        +string name
+    }
+
+    %% ────────── 主进程 ──────────
+    class pinnedMoveMain {
+        <<新增 main/pinnedMove.ts>>
+        +moveEntriesInPin(deps, input) FsMoveEntriesInPinResult
+    }
+
+    class mainIndexHandlers {
+        <<main/index.ts>>
+        +fsMoveEntriesInPin handler
+        +fsEntryProps handler
+        +dragStartPin ipcMain.on
+    }
+
+    %% ────────── 组件 ──────────
+    class PinnedFolderBrowser {
+        <<components/home/PinnedFolderBrowser.tsx>>
+        -InternalDragSource internalDragRef
+        -FsEntry propsEntry
+        +entryDragProps(entry) DragProps
+        +gripDragProps(entry) DragProps
+        +onInternalDrop(e) void
+    }
+
+    class PinnedEntryPropsDialog {
+        <<新增组件>>
+        +string pinId
+        +string dirRel
+        +FsEntry entry
+        +onClose() void
+    }
+
+    class AssetPropsDialog {
+        <<新增组件>>
+        +Asset asset
+        +onClose() void
+    }
+
+    class Modal {
+        <<既有 components/Modal.tsx>>
+        +string title
+        +onClose() void
+        +string width
+    }
+
+    %% ────────── 关系 ──────────
+    Settings "1" *-- "1" PinnedViewPrefsMap
+    Settings "1" *-- "1" PinnedEntryOrderMap : 新增键
+    PinnedViewPrefsMap "1" o-- "many" PinnedViewPrefs
+    PinnedEntryOrderMap ..> pinnedEntryOrderBridge : 写入
+    pinnedEntryOrderBridge ..> Settings : saveSettings
+    pinnedBrowserLogic ..> PinnedViewPrefs : 吃
+    pinnedBrowserLogic ..> FsEntry : 吃
+    internalDropFn ..> InternalDragSource : 吃
+    internalDropFn ..> InternalDropIntent : 出
+    PinnedFolderBrowser ..> internalDropFn : 仲裁
+    PinnedFolderBrowser ..> pinnedBrowserLogic : 排序/菜单
+    PinnedFolderBrowser ..> dragOutLogic : 抓手拖出
+    PinnedFolderBrowser ..> PinnedEntryPropsDialog : 打开
+    PinnedEntryPropsDialog --|> Modal : 套壳
+    AssetPropsDialog --|> Modal : 套壳
+    PinnedFolderBrowser ..> FsMoveEntriesInPinInput : 内移
+    PinnedFolderBrowser ..> FsEntryPropsInput : 属性
+    PinnedFolderBrowser ..> DragStartPinInput : 拖出
+    FsMoveEntriesInPinInput ..> pinnedMoveMain : 实现
+    pinnedMoveMain ..> mainIndexHandlers : 注册
+    FsEntryPropsInput ..> mainIndexHandlers
+    DragStartPinInput ..> mainIndexHandlers
+    dropRouteLogic ..> PinnedFolderBrowser : 外部拖入落点（既有 pin-entry）

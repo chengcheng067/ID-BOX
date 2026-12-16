@@ -1,50 +1,93 @@
-%% docs/12 §8 — 材质球调参持久化 + 缓存键扩展的关键时序
+%% docs/69 — v1.4 拖放增强（应用内拖 / 拖入子夹 / 拖出到外部）关键时序
+%% 历史：docs/12 §8 材质球调参的时序图已被本图取代
 sequenceDiagram
     participant U as 用户
-    participant D as CustomRenderDialog
-    participant S as store.ts
-    participant BP as shared/ballParams.ts
-    participant DB as VaultDB (assets)
-    participant M as main/ballThumb.ts
-    participant T as main/thumb.ts
-    participant FS as thumbs 目录
+    participant B as PinnedFolderBrowser.tsx
+    participant ID as logic/internalDrop.ts
+    participant OE as logic/pinnedEntryOrder.ts
+    participant A as App.tsx 全窗分派器
+    participant DO as logic/dragOut.ts
+    participant M as main/index.ts (ipcMain)
+    participant PM as main/pinnedMove.ts
+    participant FS as 文件系统
 
-    %% ── 1. 读回（详情面板 / 弹窗打开） ─────────────────────────
-    U->>D: 打开「自定义渲染」
-    D->>S: asset（含 renderParams?）
-    S->>BP: resolveRenderParams(asset)
-    BP-->>S: normalizeParams(renderParams) 或 DEFAULT_PARAM_SCALES
-    S-->>D: scales 初值（不是硬编码 DEFAULT）
+    %% ══════ 1. 应用内拖动：排序 / 拖入子夹（HTML5 会话） ══════
+    Note over B: 条目本体 draggable=true<br/>绝不绑定 beginSystemDrag（风险②）
+    U->>B: dragstart（条目本体）
+    B->>B: 多选判定：命中选中集 → 拖这 N 个<br/>未命中 → 先按它重选（风险③）
+    B->>B: dataTransfer.setData('application/x-idbox-entry',<br/>JSON{pinId, dirRel, names[]})
+    B->>B: setDragImage（可选，自绘计数徽标）
 
-    %% ── 2. 滑块 change → 防抖持久化 ────────────────────────────
-    U->>D: 拖动滑块（step 0.1）
-    D->>D: 即时重渲预览（既有）
-    D->>S: persistRenderParams(assetId, scales)（防抖 400ms）
-    S->>BP: normalizeParams(scales)
-    BP-->>S: clamp + 2 位小数的确定值
-    alt 与已存值相同（规范化后）
-        S-->>S: return（不写库、不重渲）
-    else 有变化
-        S->>DB: commitAsset → db.assets.put(renderParams)
-        S->>S: enqueueBallThumb(asset)
-
-        %% ── 3. 缓存键扩展 + 先建新再删旧 ─────────────────────
-        S->>BP: ballThumbName(id, slots, params)
-        BP->>BP: slotRelPaths(slots).join('\n') + '\n' + paramsKey(params)
-        BP-->>S: `<id>-<8位hex>.jpg`（格式不变）
-        S->>S: ballThumbIsFresh? → false（名字变了）
-        S->>M: saveBallThumb({assetId, slots, params, base64Jpeg})
-        M->>BP: ballThumbFileName(assetId, slots, normalizeParams(params))
-        M->>FS: isWithinRoot 校验后写入 newName
-        M-->>S: newName
-        S->>T: deleteOneThumb(id, oldThumbPath)
-        T->>T: parseThumbFileName + p.id===id + isWithinRoot
-        T->>FS: rm(oldName)（仅当渲染成功；失败则保留旧文件）
-        T-->>S: true
-        S->>DB: thumbPath = newName, thumbStatus = 'ready'
-        S-->>U: 网格显示新球图
+    U->>B: dragover（越过某条目 / 空区）
+    B->>A: 事件冒泡到全窗 onOver
+    A->>A: isInternalEntryDrag(e) → true → 直接 return<br/>（不 preventDefault、不走 decideDrop）
+    B->>B: e.stopPropagation() + preventDefault()（条目自身认领）
+    B->>ID: decideInternalDrop({overEntryName, overEntryIsDir,<br/>source, pointerZone})
+    Note over ID: 规则 1 拖到目录 → into-dir<br/>规则 2 目标在选中集内 → none（防环）<br/>规则 3 空白/末尾 → insertBefore=null<br/>规则 4 图标视图 pointerZone 恒 center
+    ID-->>B: InternalDropIntent
+    alt kind = 'reorder'
+        B->>B: 渲染 2px 插入线（D11，不做让位动画）
+    else kind = 'into-dir'
+        B->>B: 目录条目高亮描边（token 色，非 dark: 变体）
+    else kind = 'none'
+        B->>B: 显示禁止光标，drop 不认领
     end
 
-    %% ── 4. 既有缓存管理对参数变体的盲区（缺陷确认） ───────────
-    Note over T: findOrphanThumbs 只认「id 不在 liveIds」<br/>参数变体属于 live id → 永不判孤儿<br/>必须显式 deleteOneThumb
-    Note over S: deleteThumb(id) 是通配全删<br/>会误删封面缩略图 / named 官方渲染图<br/>材质球禁用
+    %% ── 1b. drop → 排序落盘（纯视图层，不动磁盘） ──────────────
+    U->>B: drop（排序意图）
+    B->>B: e.preventDefault() + e.stopPropagation()<br/>（双保险，防被 A 抢走 → 风险①）
+    B->>ID: applyReorder(currentOrder, movedNames, insertBeforeName)
+    ID-->>B: 新顺序数组（movedNames 整体抽出再插入）
+    B->>B: 乐观更新本地 sortedEntries（sortKey='custom' 生效）
+    B->>OE: normalizePinnedEntryOrderMap 合并 pinId/dirRel
+    OE-->>B: 新 Settings.pinnedEntryOrder
+    B->>M: ipcRenderer.invoke('settings:patch', {pinnedEntryOrder})
+    Note over B,OE: 不防抖（拖完写一次），不写 pinnedViewPrefs（D4）<br/>加载时幽灵条目过滤 + 新文件追加末尾（D6），<br/>且不在加载时写回（避免写放大）
+    M-->>B: {ok:true}
+    B-->>U: 新顺序立即可见；重启后仍保留
+
+    %% ── 1c. drop → 拖入子文件夹（真搬移，需主进程） ─────────────
+    U->>B: drop（目录条目 = into-dir）
+    B->>B: e.preventDefault() + stopPropagation()
+    B->>M: ipcRenderer.invoke('fs:moveEntriesInPin',<br/>{pinId, dirRel, names[], targetDirRel})
+    M->>PM: moveEntriesInPin(input)（纯逻辑 + 注入桩）
+    PM->>PM: G1 resolvePinnedRootById(pinId)<br/>G2 resolveWithinPinRoot(dirRel)<br/>G3 目标同样解析校验<br/>G4 源/目标均存在且为目录<br/>G5 目标名不冲突（重名整条拒，不自动改名 · U4）<br/>G6 names 不含 '..'/绝对路径/空名
+    alt 任一守卫失败
+        PM-->>M: {ok:false, error:'<中文单行原因>'}
+        M-->>B: 结果对象（IPC 永不 reject）
+        B-->>U: toast 显示 error，列表不变
+    else 全部通过
+        loop 每个 name
+            PM->>FS: renameSync(srcAbs, dstAbs)
+        end
+        PM-->>M: {ok:true, moved:n}
+        M-->>B: 结果对象
+        B->>M: fs:listDir 刷新当前层 + 目标目录（按需）
+        B->>OE: 从顺序表摘除已移走的 names（并写回）
+        B-->>U: 列表刷新 + 计数 toast
+    end
+
+    %% ══════ 2. 拖出到外部软件（系统拖拽，另一套 DOM 抓手） ══════
+    Note over B,U: 抓手分层（D1/§3.3）：本体 = 内拖<br/>列表行首列 28px 图标方块 / 图标视图磁贴 = 拖出抓手
+    U->>B: 抓手 mousedown → dragstart
+    B->>DO: beginSystemDragPin(ev, label,<br/>{pinId, dirRel, name}, startDrag)
+    Note over DO: 铁律：第一步 ev.preventDefault()<br/>否则 HTML5 会话与 OLE DoDragDrop 重入 → 原生崩溃
+    DO->>DO: ① ev.preventDefault()
+    DO->>DO: ② setData('text/plain', label)
+    DO->>DO: ③ markInternalDragOut()（防 A 误判为外部拖入）
+    DO->>M: ④ ipcRenderer.send('drag:startPin',<br/>{pinId, dirRel, name}, cardPng)
+    M->>M: resolvePinnedRootById(pinId) → root<br/>resolveWithinPinRoot(dirRel) → dirAbs<br/>path.join + isWithinPinRoot 前缀校验
+    alt 路径越界
+        M-->>U: 直接 return（静默，不弹错）
+    else 校验通过
+        M->>FS: statSync 确认存在且为文件
+        M->>M: 生成拖影 PNG（缩略图或占位卡）
+        M->>FS: startDrag({files:[abs], icon: cardPng})
+        Note over M: startDrag 阻塞至拖拽结束（不返回事件循环阻塞）
+        M->>M: 埋点 drag:start:returned + flushLogsSync()
+        M-->>U: 外部软件收到文件（v1.4 仅单选 · D8）
+    end
+
+    %% ══════ 3. 边界：全窗分派器不得介入内拖 ═══════════════════
+    Note over A: 内拖豁免先例 = isAssignDrag（材质球指派）<br/>本批新增 isInternalEntryDrag 同款豁免<br/>外部拖入矩阵 decideDrop（docs/65）零改动
+    Note over DO,M: 老通道 drag:start 的 isWithinRoot(libraryDir) 守卫<br/>必拒钉选目录 → 故必须新开 drag:startPin（D1）
