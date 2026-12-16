@@ -39,6 +39,7 @@ import {
   type FsTrashEntriesResult,
   type HomeBackgroundSaveInput,
   type HomeBackgroundSaveResult,
+  type LicenseStateResult,
   type PackageExportInput,
   type PackageExportProgressEvent,
   type PackageExportResult,
@@ -748,6 +749,24 @@ const api = {
   openExternal: (url: string): Promise<boolean> =>
     ipcRenderer.invoke(IPC.openExternal, url),
 
+  // ── 2026-12 授权系统（v1.4，机器码激活） ─────────────────────────
+  /**
+   * 本地授权状态（只读凭证 + 签名校验，**不联网**）。
+   * 渲染层打开设置页 / 启动门禁用；返回 `LicenseStateResult`。**永不 reject**。
+   */
+  licenseState: (): Promise<LicenseStateResult> => ipcRenderer.invoke(IPC.licenseState),
+  /**
+   * 激活（**联网**）：输码 → 采指纹 → 后端绑定设备 → 落盘凭证。
+   * 入参 `code: string`；返回 `LicenseStateResult`。**永不 reject**（失败在 message 里）。
+   */
+  licenseActivate: (code: string): Promise<LicenseStateResult> =>
+    ipcRenderer.invoke(IPC.licenseActivate, code),
+  /**
+   * 解绑本机（**联网**）：调后端删设备记录 → 删本地凭证 → 回到未激活。
+   * 无入参；返回 `LicenseStateResult`。**永不 reject**。
+   */
+  licenseUnbind: (): Promise<LicenseStateResult> => ipcRenderer.invoke(IPC.licenseUnbind),
+
   /**
    * 订阅「一个导入批次已结束」（共享通道：知末封面流水线 / 三源交叉验证 /
    * 插件索引快照等后置任务都挂在这里）。fire-and-forget，不阻塞导入。
@@ -935,8 +954,17 @@ const api = {
     return () => {
       ipcRenderer.off(channel, handler)
     }
-  }
+  },
 
+  // ── DEV 假数据注入（小红书宣传截图专用）──────────────────────────────────
+  /**
+   * 暂存假资产清单，主进程在退出时落盘到 `<userData>/dev-assets.json`。
+   * **能力探测**：生产包不注册该 handler（main 侧按 `IDBOX_DEV_DATA` 守卫），
+   * 渲染层调用前必须 `typeof !== 'function'` 判空跳过 —— 与 `ensureThumb`
+   * 的守卫（store.ts `ensureMissingThumbs` 头部）同一口径。
+   */
+  devAssetsSave: (assets: unknown[]): Promise<void> =>
+    ipcRenderer.invoke(IPC.devAssetsSave, assets)
 }
 
 contextBridge.exposeInMainWorld('modvault', api)

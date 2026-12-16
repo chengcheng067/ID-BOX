@@ -106,6 +106,12 @@ import {
   type UpdateInfo
 } from '../shared/types'
 import { loadSettings, normalizeSettings, saveSettings } from './settings'
+// 2026-12 授权系统（v1.4，机器码激活）：纯逻辑在 license.ts，接线在 licenseService.ts
+import { activate as licenseActivate, getSdkClient, localState, startupVerify, unbind as licenseUnbind, type LicenseState } from './licenseService'
+import type { LicenseStateResult } from '../shared/ipc'
+
+/** 授权服务（避免与全局 activate/unbind 混淆，统一走这个对象）。 */
+const licenseService = { activate: licenseActivate, unbind: licenseUnbind, localState, startupVerify }
 // TODO-15 T01：拆默认应用菜单（Windows Ctrl+W = Close Window），见 docs/67 §1.3
 import { installAppMenu } from './appMenu'
 import {
@@ -126,7 +132,7 @@ import { applyLibraryChoice, broadcastSettingsToWindows } from './settingsBroadc
 import { findSevenZip, thumbsDir } from './paths'
 import { guardDragIconPath } from './dragIconGuard'
 import { guardOpenPaths, guardTrashPaths } from './ipcGuard'
-import { fetchMergedRelease } from './updateCheck'
+import { fetchCloudRelease } from './releaseService'
 import { freeBytesOf } from './disk'
 import { deleteThumb, deleteOneThumb, ensureThumb, ensurePreview, clearThumbs, listThumbFiles, pruneThumbs, thumbStats } from './thumb'
 import { MAX_COVER_IMAGE_BYTES, writeCoverImageInto } from './coverImage'
@@ -308,6 +314,23 @@ let tray: Tray | null = null
 let backgroundHold = false
 let settings: Settings = { ...DEFAULT_SETTINGS }
 const watcher = new ArchiveWatcher()
+
+// ── 2026-12 授权系统（v1.4）运行时状态 ─────────────────────────────────
+//
+// `licenseState` 由 `startupVerify()` 在 whenReady 里填充；渲染层通过
+// `license:state` 通道读取（设置页 / 启动门禁）。初始值 = 未激活（安全默认）。
+let licenseState: LicenseState = {
+  state: 'not_activated',
+  reason: 'not_activated',
+  message: '未激活',
+  maskedCode: null,
+  deviceCount: null
+}
+
+/** 构造一个锁定态的 LicenseStateResult（IPC handler 入参校验用）。 */
+function lockedStateResult(reason: string, message: string): LicenseStateResult {
+  return { state: 'locked', reason, message, maskedCode: licenseState.maskedCode, deviceCount: null }
+}
 
 // ── 渲染进程崩溃自动恢复（DEF-19-5）────────────────────────────────────
 //
@@ -1356,6 +1379,9 @@ function createWindow(): void {
     // 顶栏 -webkit-app-region: drag 负责拖动，交互元素 no-drag。
     frame: false,
     backgroundColor: '#f8fafc',
+    // DEV 假数据截图会话（IDBOX_DEV_DATA=1 + --user-data-dir）给标题加标记，
+    // 方便 desktopCapturer 按标题精确区分假 dev 窗口与真实实例（两者标题都是 ID BOX）。
+    title: process.env['IDBOX_DEV_DATA'] === '1' ? 'ID BOX Preview' : 'ID BOX',
     webPreferences: {
       preload: path.join(app.getAppPath(), 'out/preload/index.cjs'),
       sandbox: false,
@@ -1581,6 +1607,21 @@ function bootstrap(): void {
     syncTrayWithSettings()
     restartWatcher()
 
+    // DEV 假数据注入（小红书宣传截图专用，2026-12-07）：只在启动环境带
+    // `IDBOX_DEV_DATA=1` 时生效（见文件尾部 `installDevDataHooks` 的说明）。
+    // ⚠️ 必须在 `createWindow()` **之后**：`installDevDataHooks` 里要往 `win.webContents`
+    // 注册 `did-finish-load`，而 win 只有 createWindow() 执行完才非 null。
+    // 放在 `restartWatcher()` 之后是为了不插入 createWindow → syncTray → restartWatcher
+    // 的紧挨序列（inboxWiring 测试钉死了这个顺序）。
+    installDevDataHooks()
+
+    // ── 2026-12 授权系统（v1.4）：启动验证 ─────────────────────────────
+    // 读凭证 → 采指纹 → 联网心跳 → 判定。结果存进 licenseState 供渲染层门禁用。
+    // 放在 `restartWatcher()` 之后：不插入 createWindow → syncTray → restartWatcher
+    // 的紧挨序列（inboxWiring 测试钉死了这个顺序）；渲染层窗口加载完后才会查
+    // `license:state`，验证不阻塞建窗。验证本身永不抛错（licenseService 内部全 catch）。
+    licenseState = await startupVerify()
+    logInfo('license:startup', { state: licenseState.state, reason: licenseState.reason })
 
     // SketchUp 插件收件箱（docs/48 §7 / 勘察方案 A）：监听 + 启动存量扫描。
     // 放在 createWindow() 之后：`startInboxWatcher` 的派发是 at-least-once（每 3s 重发
@@ -1647,6 +1688,72 @@ app.on('window-all-closed', () => {
   void cleanupStaging(settings.libraryDir).catch(() => {})
   if (process.platform !== 'darwin') app.quit()
 })
+
+// ── DEV 假数据注入（小红书宣传截图专用，2026-12-07）──────────────────────────
+//
+// 用途：给 `xhs-shots` 的假 dev 截图会话提供「内存资产清单 → 退出落盘 → 下次
+// 启动回传注入」的通道。真实用户库（`E:\ModVault\Library`）与真实 userData
+// （`%APPDATA%\idbox` 的 IndexedDB）**一个字节都不碰** —— 截图会话必须用
+// `--user-data-dir=<独立目录>` 启动，假索引只落在该目录的 `dev-assets.json`。
+//
+// 生效条件（三重，缺一不可）：
+// ① `process.env.IDBOX_DEV_DATA === '1'`（启动脚本注入；生产包构建与日常 dev 都不会有）；
+// ② 只有带 `--user-data-dir` 启动时才读写文件（避免与真实 userData 混用）；
+// ③ 渲染层 `window.__injectDevAssets` 只在 `import.meta.env.DEV` 下挂载
+//    （生产构建 tree-shake，executeJavaScript 调用会静默失败，无副作用）。
+function installDevDataHooks(): void {
+  if (process.env['IDBOX_DEV_DATA'] !== '1') return
+  const hasUserDataDirOverride = process.argv.some((a) => a.startsWith('--user-data-dir'))
+  if (!hasUserDataDirOverride) return
+
+  // 截图会话开远程调试端口（CDP）：Playwright / CDP 客户端可按「页面 URL 含
+  // ELECTRON_RENDERER_URL」精确连上假 dev 渲染进程，不受同名窗口干扰，
+  // 还能直接 evaluate / 截图，比 desktopCapturer 按窗口名抓可靠。
+  if (!process.env['REMOTE_DEBUGGING_PORT']) {
+    process.env['REMOTE_DEBUGGING_PORT'] = '9222'
+  }
+
+  ipcMain.handle(IPC.devAssetsSave, async (_e, assets: unknown) => {
+    try {
+      const dir = app.getPath('userData')
+      await fs.mkdir(dir, { recursive: true })
+      const file = path.join(dir, 'dev-assets.json')
+      await fs.writeFile(file, JSON.stringify({ version: 1, assets }, null, 2), 'utf8')
+    } catch {
+      /* 截图会话的暂存失败不影响主流程 */
+    }
+  })
+
+  // 页面加载完成后延时注入：等渲染层 `store.init()` 跑完（假清单要盖进内存态，
+  // 太早注入会被 init 的 `set({assets})` 覆盖）。2 秒对截图会话足够，
+  // 且只在假 dev 环境生效，不影响正常启动体验。
+  win?.webContents.once('did-finish-load', () => {
+    // 截图会话：把窗口顶到前台（后台窗口的 desktopCapturer 截图可能是空白/旧帧）。
+    try {
+      win?.show()
+      win?.focus()
+    } catch {
+      /* 窗口已销毁等：静默 */
+    }
+    setTimeout(() => {
+      const file = path.join(app.getPath('userData'), 'dev-assets.json')
+      void (async () => {
+        try {
+          const raw = await fs.readFile(file, 'utf8')
+          const parsed = JSON.parse(raw) as { version?: number; assets?: Asset[] }
+          if (parsed.version === 1 && Array.isArray(parsed.assets)) {
+            await win?.webContents.executeJavaScript(
+              `window.__injectDevAssets && window.__injectDevAssets(${JSON.stringify(parsed.assets)})`
+            )
+          }
+        } catch {
+          /* 没有假清单 = 普通会话，静默 */
+        }
+      })()
+    }, 2000)
+  })
+}
+
 // 退出前停掉收件箱监听与派发重发：不能留着定时器在 exit 流程里继续 `webContents.send`
 app.on('will-quit', () => {
   stopInboxWatcher()
@@ -4270,6 +4377,23 @@ ipcMain.on(IPC.cancelImport, () => {
 /** 设置·关于 tab 的版本胶囊 / tab 栏左下角小字（§3.6） */
 ipcMain.handle(IPC.getAppVersion, () => app.getVersion())
 
+// ── 2026-12 授权系统（v1.4，机器码激活）──────────────────────────────────
+//
+// 三条通道全部 invoke、永不 reject；失败原因写在返回值的 message 字段。
+// 实现见 src/main/licenseService.ts（纯逻辑在 license.ts + licenseFingerprint.ts）。
+
+/** 本地授权状态（只读凭证 + 签名校验，不联网）。 */
+ipcMain.handle(IPC.licenseState, () => localState())
+
+/** 激活（联网）：输码 → 采指纹 → 后端绑定 → 落盘凭证。 */
+ipcMain.handle(IPC.licenseActivate, async (_e, code: unknown) => {
+  if (typeof code !== 'string') return lockedStateResult('invalid_code', '请输入激活码')
+  return licenseService.activate(code)
+})
+
+/** 解绑本机（联网）：删后端设备记录 → 删本地凭证。 */
+ipcMain.handle(IPC.licenseUnbind, async () => licenseService.unbind())
+
 // ── 一键打包与素材同步（docs/58 §2.5 · T1 骨架占位）─────────────────────────
 //
 // 两条 progress 是 **main → renderer** 方向，主进程是发送方而非接收方，
@@ -4412,8 +4536,8 @@ function checkUpdateWithCache(force: boolean): Promise<UpdateInfo> {
   }
   if (updateInFlight) return updateInFlight
   const current = app.getVersion()
-  // 2026-11 起改用「跨版本合并」：用户跳过中间版本时，说明里会包含这些版本的更新内容。
-  updateInFlight = fetchMergedRelease({ current })
+  // 2026-12 起切到 WorkBuddy 后端 releases 表（不再依赖 GitHub API）
+  updateInFlight = fetchCloudRelease({ current, rpcClient: getSdkClient() })
     .then((info) => {
       // 只缓存成功结论；失败留空 → 下次调用真的重试
       updateCache = info.error === null ? info : null
