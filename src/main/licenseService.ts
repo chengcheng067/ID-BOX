@@ -193,7 +193,9 @@ export async function startupVerify(): Promise<LicenseState> {
  * 激活：输码 → 调后端 → 落盘凭证。
  */
 export async function activate(code: string): Promise<LicenseState> {
-  const trimmed = code.trim()
+  // 激活码统一大写匹配：后端 licenses.code 存的是大写（IDB-XXXX-XXXX-XXXX），
+  // 用户手敲/从聊天里复制小写也能激活（2026-12-23 顺手修：之前 `code = p_code` 精确比较会判无效）。
+  const trimmed = code.trim().toUpperCase()
   if (!trimmed) return lockedState('invalid_code', '请输入激活码')
 
   const fp = currentFingerprint()
