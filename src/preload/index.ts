@@ -751,8 +751,9 @@ const api = {
 
   // ── 2026-12 授权系统（v1.4，机器码激活） ─────────────────────────
   /**
-   * 本地授权状态（只读凭证 + 签名校验，**不联网**）。
-   * 渲染层打开设置页 / 启动门禁用；返回 `LicenseStateResult`。**永不 reject**。
+   * 授权状态（**运行时快照** = 启动校验结果，含启动心跳的放行/拒绝判定）。
+   * 渲染层启动门禁 / 设置页用；返回 `LicenseStateResult`。**永不 reject**。
+   * ⚠️ 首次调用会等启动校验跑完（含心跳）；不是每次都现查本地凭证。
    */
   licenseState: (): Promise<LicenseStateResult> => ipcRenderer.invoke(IPC.licenseState),
   /**
@@ -766,6 +767,11 @@ const api = {
    * 无入参；返回 `LicenseStateResult`。**永不 reject**。
    */
   licenseUnbind: (): Promise<LicenseStateResult> => ipcRenderer.invoke(IPC.licenseUnbind),
+  /**
+   * 重新联网验证（重跑启动校验 + 心跳），门禁「联网重试」用。
+   * 返回新的 `LicenseStateResult`。**永不 reject**。
+   */
+  licenseRetry: (): Promise<LicenseStateResult> => ipcRenderer.invoke(IPC.licenseRetry),
 
   /**
    * 订阅「一个导入批次已结束」（共享通道：知末封面流水线 / 三源交叉验证 /

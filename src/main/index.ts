@@ -327,6 +327,14 @@ let licenseState: LicenseState = {
   deviceCount: null
 }
 
+/**
+ * 启动校验（startupVerify，含联网心跳）的在途 promise。
+ * `license:state` 首次调用要等它跑完 —— 否则 startupVerify 还没结束时门禁会读到
+ * 默认的 not_activated，已激活用户先闪一下激活页。
+ * 启动校验结束后置回 null；`license:retry` 重试时也会挂上它（防并发重入）。
+ */
+let licenseVerifyInFlight: Promise<LicenseState> | null = null
+
 /** 构造一个锁定态的 LicenseStateResult（IPC handler 入参校验用）。 */
 function lockedStateResult(reason: string, message: string): LicenseStateResult {
   return { state: 'locked', reason, message, maskedCode: licenseState.maskedCode, deviceCount: null }
@@ -1620,7 +1628,12 @@ function bootstrap(): void {
     // 放在 `restartWatcher()` 之后：不插入 createWindow → syncTray → restartWatcher
     // 的紧挨序列（inboxWiring 测试钉死了这个顺序）；渲染层窗口加载完后才会查
     // `license:state`，验证不阻塞建窗。验证本身永不抛错（licenseService 内部全 catch）。
-    licenseState = await startupVerify()
+    licenseVerifyInFlight = startupVerify()
+    try {
+      licenseState = await licenseVerifyInFlight
+    } finally {
+      licenseVerifyInFlight = null
+    }
     logInfo('license:startup', { state: licenseState.state, reason: licenseState.reason })
 
     // SketchUp 插件收件箱（docs/48 §7 / 勘察方案 A）：监听 + 启动存量扫描。
@@ -4382,17 +4395,51 @@ ipcMain.handle(IPC.getAppVersion, () => app.getVersion())
 // 三条通道全部 invoke、永不 reject；失败原因写在返回值的 message 字段。
 // 实现见 src/main/licenseService.ts（纯逻辑在 license.ts + licenseFingerprint.ts）。
 
-/** 本地授权状态（只读凭证 + 签名校验，不联网）。 */
-ipcMain.handle(IPC.licenseState, () => localState())
-
-/** 激活（联网）：输码 → 采指纹 → 后端绑定 → 落盘凭证。 */
-ipcMain.handle(IPC.licenseActivate, async (_e, code: unknown) => {
-  if (typeof code !== 'string') return lockedStateResult('invalid_code', '请输入激活码')
-  return licenseService.activate(code)
+/**
+ * 授权状态（运行时快照 = 启动校验 / 心跳判定的结果）。
+ *
+ * ⚠️ 必须返回 `licenseState`，**不能**每次现调 `localState()`：
+ * `localState()` 只读本地凭证、不算心跳 → 后端吊销 / 被踢（心跳拒绝）的结论到不了门禁，
+ * 被吊销的机器仍能按 7 天宽限进主界面（2026-12-23 演示时实测发现）。
+ * 启动校验还没跑完时先等它（避免已激活用户在窗口刚加载的几十毫秒里看到激活页）。
+ */
+ipcMain.handle(IPC.licenseState, async () => {
+  if (licenseVerifyInFlight) await licenseVerifyInFlight.catch(() => undefined)
+  return licenseState
 })
 
-/** 解绑本机（联网）：删后端设备记录 → 删本地凭证。 */
-ipcMain.handle(IPC.licenseUnbind, async () => licenseService.unbind())
+/** 激活（联网）：输码 → 采指纹 → 后端绑定 → 落盘凭证。成功时同步运行时快照。 */
+ipcMain.handle(IPC.licenseActivate, async (_e, code: unknown) => {
+  if (typeof code !== 'string') return lockedStateResult('invalid_code', '请输入激活码')
+  const result = await licenseService.activate(code)
+  if (result.state === 'activated') licenseState = result
+  return result
+})
+
+/** 解绑本机（联网）：删后端设备记录 → 删本地凭证。快照同步为未激活。 */
+ipcMain.handle(IPC.licenseUnbind, async () => {
+  const result = await licenseService.unbind()
+  licenseState = result
+  return result
+})
+
+/**
+ * 重新联网验证（门禁「联网重试」）：重跑一遍启动校验（读凭证 → 采指纹 → 心跳 → 判定），
+ * 刷新运行时快照并返回。以前门禁重试调的是 `licenseState`（localState 只读本地凭证），
+ * 永远返回 offline_expired → 这个按钮点多少次都出不来（2026-12-23 演示时发现）。
+ */
+ipcMain.handle(IPC.licenseRetry, async () => {
+  const inFlight = startupVerify()
+  licenseVerifyInFlight = inFlight
+  try {
+    const state = await inFlight
+    licenseState = state
+    logInfo('license:retry', { state: state.state, reason: state.reason })
+    return state
+  } finally {
+    licenseVerifyInFlight = null
+  }
+})
 
 // ── 一键打包与素材同步（docs/58 §2.5 · T1 骨架占位）─────────────────────────
 //

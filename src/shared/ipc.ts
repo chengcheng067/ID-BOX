@@ -203,12 +203,26 @@ export const IPC = {
    */
   checkUpdate: 'app:checkUpdate',
   // ── 2026-12 授权系统（v1.4，机器码激活） ─────────────────────────
-  /** 本地授权状态（只读凭证 + 签名校验，不联网）。返回 LicenseStateResult */
+  /**
+   * 授权状态（**运行时快照** = 启动校验的结果，含启动心跳的放行/拒绝判定）。
+   * 返回 LicenseStateResult。永不 reject。
+   *
+   * ⚠️ 不是每次调用都现查本地凭证：首次调用要等启动校验（startupVerify，含心跳）
+   * 跑完，之后返回内存里的最新快照（激活/解绑/重试都会更新它）。
+   * 以前这里直接调 `localState()`（只读本地凭证、没有心跳）→ 后端心跳拒绝
+   * （吊销 / 被踢 / not_bound）永远到不了门禁，仍按 7 天宽限放行
+   * （2026-12-23 演示时实测发现，已改）。
+   */
   licenseState: 'license:state',
   /** 激活（联网）。入参 code: string；返回 LicenseStateResult。永不 reject */
   licenseActivate: 'license:activate',
   /** 解绑本机（联网）。无入参；返回 LicenseStateResult。永不 reject */
   licenseUnbind: 'license:unbind',
+  /**
+   * 重新联网验证（重跑启动校验：读凭证 → 采指纹 → 心跳 → 判定）并返回新状态。
+   * 门禁「联网重试」（离线超期）与「授权异常」的重试用；无入参，永不 reject。
+   */
+  licenseRetry: 'license:retry',
   /**
    * 用系统默认浏览器打开 http(s) 外链（「去下载」按钮）。
    * 与 `openPath` 分开：`shell.openPath` 是给本地路径用的，喂 URL 在 Windows 上

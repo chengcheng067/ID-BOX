@@ -105,7 +105,10 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
     setSubmitting(true)
     setError('')
     try {
-      const state = await window.modvault.licenseState()
+      // ⚠️ 必须走 licenseRetry（重跑启动校验 + 心跳），不能用 licenseState：
+      // licenseState 只读运行时快照（离线超期时它就是 offline_expired），
+      // 拿它重试等于原地打转 —— 永远出不来（2026-12-23 演示时发现）。
+      const state = await window.modvault.licenseRetry()
       applyState(state)
     } catch {
       setError('无法连接验证服务器，请检查网络')
@@ -201,7 +204,7 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
             <button
               onClick={() => void handleRetry()}
               disabled={submitting || leaving}
-              className="btn btn-primary w-full !py-2.5 text-[13.5px] font-medium disabled:opacity-50"
+              className="btn btn-primary w-full justify-center !py-2.5 text-[13.5px] font-medium disabled:opacity-50"
             >
               {submitting ? '验证中…' : '联网重试'}
             </button>
@@ -209,7 +212,7 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
             <button
               onClick={() => void handleActivate()}
               disabled={submitting || leaving || !codeInput.trim()}
-              className="btn btn-primary w-full !py-2.5 text-[13.5px] font-medium disabled:opacity-50"
+              className="btn btn-primary w-full justify-center !py-2.5 text-[13.5px] font-medium disabled:opacity-50"
             >
               {submitting ? '激活中…' : '激活'}
             </button>
