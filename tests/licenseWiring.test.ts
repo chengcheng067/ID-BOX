@@ -106,4 +106,17 @@ describe('licenseWiring · 源码守卫', () => {
     const block = src.slice(at, at + 420)
     expect(block).toContain("if (result.state === 'not_activated') licenseState = result")
   })
+
+  it('⑩ 门禁「微信获取」是可点按钮 + 弹窗放微信二维码（不是死文本）', () => {
+    const gate = readSrc('src/renderer/components/LicenseGate.tsx')
+    // 复用设置页的微信联系二维码，不另起一张图
+    expect(gate).toContain("from '../assets/brand/contact-qr.png'")
+    // 按钮可点开弹窗（不再是 <span>私信获取</span> 这种按不动的文本）
+    expect(gate).toContain('onClick={() => setContactOpen(true)}')
+    expect(gate).toContain('<Modal title="获取激活码"')
+    // 弹窗里有二维码 + 微信号复制
+    expect(gate).toContain('alt="微信加好友二维码"')
+    expect(gate).toContain("WECHAT_ID = 'Grinch0607'")
+    expect(gate).toContain('navigator.clipboard.writeText(WECHAT_ID)')
+  })
 })

@@ -21,7 +21,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LicenseStateResult } from '../../shared/ipc'
 import { onLicenseChanged } from '../logic/licenseEvents'
+import { Modal } from './Modal'
 import brandMark from '../assets/brand/mark.png'
+import contactQr from '../assets/brand/contact-qr.png'
+
+/** 获取激活码的联系微信（与设置页「关于」的 contact-qr 是同一个微信） */
+const WECHAT_ID = 'Grinch0607'
 
 type GateState = 'loading' | 'activated' | 'need_activate' | 'locked' | 'offline_expired'
 
@@ -38,7 +43,21 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
   const [leaving, setLeaving] = useState(false)
   /** 错误计数：每次失败 +1，用作整卡 key（否则连续同样错误不重播 shake） */
   const [errorTick, setErrorTick] = useState(0)
+  /** 「微信获取」弹窗（未激活用户点这里看激活码怎么拿） */
+  const [contactOpen, setContactOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
   const leavingTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  /** 复制微信号（不依赖 store notice —— 门禁态下 App 还没挂载） */
+  const handleCopyWechat = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(WECHAT_ID)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      // 剪贴板被拒时不报错，用户可以照着弹窗里的号手敲
+    }
+  }, [])
 
   useEffect(
     () => () => {
@@ -249,11 +268,45 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
           <div className="mt-5 border-t border-soft-line pt-4 text-center">
             <p className="text-[11.5px] leading-[1.7] text-tertiary">
               还没有激活码？
-              <span className="text-accent-text"> 私信获取</span>
+              <button
+                type="button"
+                onClick={() => setContactOpen(true)}
+                className="ml-1 cursor-pointer text-accent-text underline-offset-2 transition hover:underline"
+              >
+                微信获取
+              </button>
             </p>
           </div>
         </div>
       </div>
+
+      {/* 「微信获取激活码」弹窗：只放微信二维码 + 微信号复制。
+          二维码展示沿用设置页 SupportCard 的三层可扫性保护（白底 / 13px 内边距 / object-contain）。 */}
+      {contactOpen && (
+        <Modal title="获取激活码" onClose={() => setContactOpen(false)} width="max-w-[320px]">
+          <div className="flex flex-col items-center text-center">
+            <div className="flex items-center justify-center rounded-xl border border-soft-line bg-white p-[13px]">
+              <img
+                src={contactQr}
+                alt="微信加好友二维码"
+                draggable={false}
+                className="h-[168px] w-[168px] object-contain"
+              />
+            </div>
+            <p className="mt-3 text-[13px] leading-[1.7] text-primary">微信扫码加我，备注「ID BOX」</p>
+            <p className="mt-1 text-[11.5px] leading-[1.7] text-tertiary">
+              验证通过后发你激活码，一个激活码最多可绑定 2 台电脑。
+            </p>
+            <button
+              type="button"
+              className="btn mt-4 w-full justify-center"
+              onClick={() => void handleCopyWechat()}
+            >
+              {copied ? '已复制微信号' : `复制微信号 ${WECHAT_ID}`}
+            </button>
+          </div>
+        </Modal>
+      )}
     </div>
   )
 }
