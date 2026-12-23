@@ -233,14 +233,6 @@ function sketchupInstallText(install: PluginInstallStatus | undefined): string |
 }
 
 /**
- * 反馈卡里的 GitHub Issue 入口。
- *
- * 走**既有** `window.modvault.openExternal`（preload 已接 `shell:openExternal`，
- * 主进程侧有协议白名单），不新开桥、不改 shared/types。
- */
-const GITHUB_ISSUES_URL = 'https://github.com/chengcheng067/ID-BOX/issues'
-
-/**
  * 分段控件的两个 class 片段（设计语言「② 分段控件」）。
  *
  * 为什么不做成 `<Segmented>` 组件：四个调用点（压缩包处置 / 动效 / 撤销期 / 保留期）
@@ -3869,7 +3861,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         </div>
         <SettingsRow
           title="启动时自动检查更新"
-          desc="每次启动查一次 GitHub Releases；断网或失败不影响使用"
+          desc="每次启动检查一次新版本；断网或失败不影响使用"
           actions={
             <Toggle
               checked={settings.autoCheckUpdate !== false}
@@ -3925,25 +3917,6 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           qrSrc={contactQr}
           qrAlt="微信加好友二维码"
           caption="用得不顺手、想要什么功能，扫码直接跟我说。"
-          footer={
-            <button
-              className="inline-flex items-center rounded-[8px] border border-accent/30 bg-accent-tint px-2.5 py-[5px] text-[12px] text-accent-text transition hover:bg-accent-tint/70"
-              onClick={async () => {
-                // `openExternal` **永不 reject**：成功 true / 被拒或失败 false
-                // （主进程只放行 https: / http:，长度上限 2048，控制字符拒）。
-                // 所以拿返回值判断，不把 .catch 当主判据。
-                const ok = await window.modvault.openExternal(GITHUB_ISSUES_URL)
-                if (!ok) {
-                  useVault.setState({
-                    notice: '链接打开失败，可手动访问 github.com/chengcheng067/ID-BOX/issues'
-                  })
-                }
-              }}
-              title={GITHUB_ISSUES_URL}
-            >
-              在 GitHub 提 Issue ↗
-            </button>
-          }
         />
       </div>
 

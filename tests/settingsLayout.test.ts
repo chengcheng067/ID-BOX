@@ -257,29 +257,20 @@ describe('组件语言：SettingsCard / SettingsRow / StatusBadge / PageHeader',
   })
 })
 
-// ── ④ 反馈卡的 GitHub Issue 入口 ──────────────────────────────────────
-describe('关于页：GitHub Issue 入口走既有 openExternal 桥', () => {
+// ── ④ 反馈卡：GitHub Issue 入口（2026-12-23 用户要求移除）──────────────
+describe('关于页：GitHub Issue 入口已移除（用户 2026-12-23）', () => {
   const src = raw()
   const code = codeOnly(src)
 
-  it('反馈卡里有「在 GitHub 提 Issue」按钮，URL 指向本仓库 issues', () => {
-    expect(code).toContain('在 GitHub 提 Issue')
-    expect(code).toContain('https://github.com/chengcheng067/ID-BOX/issues')
+  it('反馈卡里不再有「在 GitHub 提 Issue」按钮，也不再有 issues URL', () => {
+    expect(code).not.toContain('在 GitHub 提 Issue')
+    expect(code).not.toContain('https://github.com/chengcheng067/ID-BOX/issues')
+    expect(code).not.toContain('GITHUB_ISSUES_URL')
   })
 
-  it('点击走 window.modvault.openExternal（不新开桥、不拼 window.open）', () => {
-    expect(code).toContain('window.modvault.openExternal(GITHUB_ISSUES_URL)')
-    expect(code).not.toContain('window.open(')
-  })
-
-  it('openExternal 的返回值才是判据（它永不 reject，别拿 .catch 当主路径）', () => {
-    // 契约：成功 true / 被拒或失败 false（主进程只放行 https:/http:）
-    expect(code).toContain('const ok = await window.modvault.openExternal(GITHUB_ISSUES_URL)')
-    expect(code).toMatch(/if \(!ok\)/)
-    // 打开失败要给可行动的提示（不能静默什么都不发生）
-    expect(code).toContain('链接打开失败，可手动访问 github.com/chengcheng067/ID-BOX/issues')
-    // GitHub 这一处不许把 .catch 当主判据
-    expect(code).toMatch(/openExternal\(GITHUB_ISSUES_URL\)(?!\s*\.catch)/)
+  it('反馈卡本身还在（微信二维码仍留着）', () => {
+    expect(code).toContain('用得不顺手、想要什么功能，扫码直接跟我说。')
+    expect(code).toContain('qrSrc={contactQr}')
   })
 
   it('二维码统一 146×146（两卡同尺寸，扫得出来）', () => {
