@@ -75,4 +75,35 @@ describe('licenseWiring · 源码守卫', () => {
     expect(block).toContain('licenseRetry()')
     expect(block).not.toContain('licenseState()')
   })
+
+  it('⑦ 解绑成功后设置页通知门禁重新评估（否则软件留在主界面直到重启）', () => {
+    const src = readSrc('src/renderer/components/SettingsDialog.tsx')
+    const at = src.indexOf('window.modvault.licenseUnbind()')
+    expect(at, '找不到解绑调用').toBeGreaterThan(0)
+    const block = src.slice(at, at + 520)
+    expect(block).toContain('notifyLicenseChanged()')
+    expect(block).toContain('onClose()')
+  })
+
+  it('⑧ 门禁订阅授权变化信号 + 非激活态重置 leaving（否则退回后的卡片永远透明）', () => {
+    const gate = readSrc('src/renderer/components/LicenseGate.tsx')
+    expect(gate).toContain('onLicenseChanged(')
+    const applyAt = gate.indexOf('const applyState = useCallback')
+    expect(applyAt).toBeGreaterThan(0)
+    const applyBlock = gate.slice(applyAt, applyAt + 1200)
+    expect(applyBlock).toContain('setLeaving(false)')
+    // 订阅回调里要重新拉 licenseState 并喂给 applyState
+    const subAt = gate.indexOf('onLicenseChanged(')
+    const subBlock = gate.slice(subAt, subAt + 600)
+    expect(subBlock).toContain('licenseState()')
+    expect(subBlock).toContain('applyState(')
+  })
+
+  it('⑨ 解绑只在成功时刷新运行时快照（网络失败返回 locked 不能覆盖运行中的已激活态）', () => {
+    const src = readSrc('src/main/index.ts')
+    const at = src.indexOf('ipcMain.handle(IPC.licenseUnbind')
+    expect(at).toBeGreaterThan(0)
+    const block = src.slice(at, at + 420)
+    expect(block).toContain("if (result.state === 'not_activated') licenseState = result")
+  })
 })

@@ -20,6 +20,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LicenseStateResult } from '../../shared/ipc'
+import { onLicenseChanged } from '../logic/licenseEvents'
 import brandMark from '../assets/brand/mark.png'
 
 type GateState = 'loading' | 'activated' | 'need_activate' | 'locked' | 'offline_expired'
@@ -46,20 +47,24 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
     []
   )
 
-  /** 把后端状态映射到门禁档位（启动 / 激活 / 重试三处共用，避免重复三元） */
+  /** 把后端状态映射到门禁档位（启动 / 激活 / 重试 / 解绑通知 共用，避免重复三元） */
   const applyState = useCallback((state: LicenseStateResult) => {
     setLicenseInfo(state)
     if (state.state === 'activated') {
       // 先播淡出动画，再切到 activated（让 children 挂载时界面已经稳定）
       setLeaving(true)
       leavingTimer.current = setTimeout(() => setGate('activated'), EXIT_ANIM_MS)
-    } else if (state.state === 'offline_expired') {
-      setGate('offline_expired')
-    } else if (state.state === 'locked') {
-      setGate('locked')
-    } else {
-      setGate('need_activate')
+      return
     }
+    // 非激活态：可能从「已放行」退回门禁（解绑本机）。必须摘掉 leaving ——
+    // leaving=true 时卡片带 license-card-leaving（淡出动画 both 保持 opacity:0），
+    // 不重置的话退回后的激活卡片永远看不见。
+    setLeaving(false)
+    setCodeInput('')
+    setError('')
+    if (state.state === 'offline_expired') setGate('offline_expired')
+    else if (state.state === 'locked') setGate('locked')
+    else setGate('need_activate')
   }, [])
 
   // 启动时查一次状态
@@ -78,6 +83,21 @@ export function LicenseGate({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true
     }
+  }, [applyState])
+
+  // 授权变化（如设置页「解绑本机」成功）→ 重新评估，退回激活界面。
+  // 用 licenseState 读运行时快照即可：main 的 licenseUnbind handler 已把快照同步为 not_activated。
+  useEffect(() => {
+    return onLicenseChanged(() => {
+      void (async () => {
+        try {
+          const state = await window.modvault.licenseState()
+          applyState(state)
+        } catch {
+          // 通信失败保持现状，下次启动校验兜底
+        }
+      })()
+    })
   }, [applyState])
 
   const handleActivate = useCallback(async () => {

@@ -4416,10 +4416,14 @@ ipcMain.handle(IPC.licenseActivate, async (_e, code: unknown) => {
   return result
 })
 
-/** 解绑本机（联网）：删后端设备记录 → 删本地凭证。快照同步为未激活。 */
+/**
+ * 解绑本机（联网）：删后端设备记录 → 删本地凭证。
+ * ⚠️ 只在解绑成功（not_activated）时刷新快照 —— 网络失败会返回 locked，
+ * 若无条件覆盖会把运行中的已激活会话错标成 locked。
+ */
 ipcMain.handle(IPC.licenseUnbind, async () => {
   const result = await licenseService.unbind()
-  licenseState = result
+  if (result.state === 'not_activated') licenseState = result
   return result
 })
 

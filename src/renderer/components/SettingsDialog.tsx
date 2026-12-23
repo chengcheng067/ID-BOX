@@ -8,6 +8,7 @@ import {
   type SVGProps
 } from 'react'
 import { useVault, type ZhimoReclassSummary } from '../store'
+import { notifyLicenseChanged } from '../logic/licenseEvents'
 import {
   DEFAULT_SETTINGS,
   DISPOSAL_LABEL,
@@ -4573,9 +4574,12 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
                   const r = await window.modvault.licenseUnbind()
                   setLicense(r)
                   if (r.state === 'not_activated') {
-                    // 解绑成功 → 关弹窗，刷新门禁（本地凭证已删，下次启动会要求激活）
+                    // 解绑成功 → 关确认弹窗 + 关设置弹窗，再通知门禁重新评估：
+                    // 本地凭证已删、main 运行时快照已同步 not_activated → 立刻退回激活界面。
+                    // （2026-12-23 前这里只关了确认弹窗、没人通知门禁，软件会留在主界面直到重启。）
                     setUnbindOpen(false)
-                    useVault.setState({ notice: '已解绑本机，下次启动需要重新激活' })
+                    onClose()
+                    notifyLicenseChanged()
                   } else {
                     setUnbindError(r.message || '解绑失败，请确认网络后重试')
                   }
