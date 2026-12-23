@@ -15,7 +15,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
 import { createHash } from 'node:crypto'
-import { execSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { createWorkBuddyCloud } from '@tencent-ai/workbuddy-cloud-sdk'
 import { collectFingerprint, type CommandRunner } from './licenseFingerprint'
 import {
@@ -38,9 +38,17 @@ const PUBLIC_CONFIG = {
 
 // ── 命令执行器（生产实现） ─────────────────────────────────────
 
+/**
+ * ⚠️ 必须用 `execFileSync(cmd, args)` 而不是 `execSync(\`${cmd} ${args.join(' ')}\`)`：
+ * 后者会把参数拼成一条命令行交给 cmd.exe，PowerShell 里的 `|` 会被 cmd 当管道拆开
+ * （`Get-CimInstance ... | Select-Object ...` → `Select-Object` 被当成命令 → 直接失败）。
+ * Windows 11 24H2 起 `wmic` 已移除，指纹只能靠 PowerShell 兜底，拼串写法会让
+ * 主板/系统盘序列号永远取不到（2026-12-23 dev 实测：wmic ENOENT + 拼串 ps 报
+ * “Select-Object 不是内部或外部命令”）。execFileSync 按 argv 传参、不经 shell，管道正常。
+ */
 const runCommand: CommandRunner = (cmd, args) => {
   try {
-    const out = execSync(`${cmd} ${args.join(' ')}`, {
+    const out = execFileSync(cmd, args, {
       encoding: 'utf-8',
       timeout: 5000,
       windowsHide: true,
