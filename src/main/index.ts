@@ -1716,6 +1716,16 @@ function bootstrap(): void {
   })
 }
 
+// ── dev 测试便利：远程调试端口 ──────────────────────────────────────────────
+// 带 `IDBOX_DEV_CDP=1`（或指定端口）启动 dev 时开 Chromium CDP，供自动化脚本
+// （CDP Runtime.evaluate / 点击）做验证（如 dev 的 IndexedDB 是空库时触发「重新扫描」）。
+// 安装版忽略该环境变量。
+if (!app.isPackaged && process.env.IDBOX_DEV_CDP) {
+  const devCdpPort = process.env.IDBOX_DEV_CDP === '1' ? '9222' : process.env.IDBOX_DEV_CDP
+  app.commandLine.appendSwitch('remote-debugging-port', devCdpPort)
+  app.commandLine.appendSwitch('remote-allow-origins', '*')
+}
+
 // ── 单实例锁（C3，架构盘点第二塌点） ────────────────────────────────
 //
 // 旧实现丢弃了 `requestSingleInstanceLock()` 的返回值：第二个进程照常启动，
