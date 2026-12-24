@@ -80,7 +80,10 @@ export function getSdkClient(): LicenseRpcClient {
 // ── 凭证文件路径 ─────────────────────────────────────────────
 
 function credPath(): string {
-  return path.join(app.getPath('userData'), 'license.json')
+  // dev（未打包）用独立凭证文件：测试态（沙箱里读不到 MachineGuid）算出的指纹与安装版不同，
+  // 共用 license.json 会互相触发 hardware_changed → 互删凭证。安装版仍只认 license.json。
+  const file = app.isPackaged ? 'license.json' : 'license.dev.json'
+  return path.join(app.getPath('userData'), file)
 }
 
 function readCredential(): LicenseCredential | null {
@@ -156,7 +159,7 @@ export interface LicenseState {
  * 启动验证：读凭证 → 采指纹 → 联网心跳 → 判定。
  * 这是 app.whenReady() 后、窗口创建前调用的入口。
  */
-export async function startupVerify(): Promise<LicenseState> {
+async function runStartupVerify(): Promise<LicenseState> {
   const cred = readCredential()
   const fp = currentFingerprint()
 
@@ -197,6 +200,27 @@ export async function startupVerify(): Promise<LicenseState> {
   }
 
   return stateFromDecision(decision, cred)
+}
+
+/**
+ * 启动验证入口（对外保持原名）。
+ *
+ * 测试便利（仅 dev，`!app.isPackaged`）：仍未激活且启动时带了环境变量
+ * `IDBOX_DEV_LICENSE_CODE` → 自动用该激活码走一次激活，成功后直接进主页，
+ * 不用每次测试手敲激活码。安装版没有这个分支（环境变量被忽略）。
+ * 激活失败（码错 / 设备超限 / 断网）就照常回落到激活页。
+ */
+export async function startupVerify(): Promise<LicenseState> {
+  const state = await runStartupVerify()
+  if (state.state !== 'activated' && !app.isPackaged) {
+    const devCode = (process.env.IDBOX_DEV_LICENSE_CODE || '').trim()
+    if (devCode) {
+      const activated = await activate(devCode)
+      if (activated.state === 'activated') return activated
+      return state
+    }
+  }
+  return state
 }
 
 /**
