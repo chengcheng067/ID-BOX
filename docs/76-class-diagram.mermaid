@@ -1,0 +1,83 @@
+%% docs/76 — V1.5 增量架构核心类图（F04 词表 / F01 向量 / F06 聚类 / F08 种子 / F09 主色）
+classDiagram
+  class UsedVocabularyRecord {
+    +string projectFolder
+    +string skpIdentity
+    +string skpFingerprint
+    +string assetId
+    +string at
+    +string pluginVersion
+  }
+  class UsedVocabulary {
+    +number apiVersion
+    +string sidecar
+    +string assetId
+    +string updatedAt
+    +UsedVocabularyRecord[] records
+    +parse(text) UsedVocabulary
+  }
+  class ProjectUsageRuby {
+    +record_insert(record, model, manifest) bool
+    +resolve_project_folder(skp_path) string
+    +normalize_path(p) string
+    +write_sidecar(dir, json) bool
+  }
+  class ProjectUsedCollector {
+    +libraryDir string
+    +collect(pinId) ProjectUsedCollectResult
+    +resolve_conflicts(records) UsedVocabularyRecord[]
+    +write_attribution(records) void
+  }
+  class ProjectUsedExporter {
+    +write(pinId, destPath, includeList) PackageExportResult
+    +cancel() void
+  }
+  class VectorStore {
+    +string metaPath
+    +Float32Array vectors
+    +idsJson
+    +append(assetId, vec, dHash, salt) void
+    +markDirty(assetId, salt) void
+    +load() VisualIndexStatus
+  }
+  class IndexScheduler {
+    +pause() void
+    +resume() void
+    +rebuild() void
+    +enqueue(assetId, thumbFile, salt) void
+  }
+  class VisualSearch {
+    +findSimilar(query, box, limit) VisualQueryResult
+    +dotTopK(vec, k) VisualHit[]
+  }
+  class VisualCluster {
+    +cluster(cosThreshold, hashThreshold) VisualClusterResult
+  }
+  class SavedView {
+    +string id
+    +string name
+    +Record filters
+    +string sort?
+    +VisualSeed seed?
+    +number createdAt
+  }
+  class DominantColorIndex {
+    +extract(bitmap) DominantColorFeature
+    +ensureCache(assetIds) void
+    +getCache() Record
+  }
+  class SelectionListRenderer {
+    +renderHtml(title, fields, items) string
+    +renderCsv(title, fields, items) string
+  }
+
+  UsedVocabulary "1" *-- "0..*" UsedVocabularyRecord
+  ProjectUsageRuby ..> UsedVocabulary : writes sidecar
+  ProjectUsedCollector ..> UsedVocabulary : reads sidecars
+  ProjectUsedExporter --> ProjectUsedCollector : uses
+  ProjectUsedExporter --> SelectionListRenderer : optional list
+  IndexScheduler --> VectorStore : appends
+  VisualSearch --> VectorStore : reads Float32Array
+  VisualCluster --> VectorStore : read-only
+  SavedView o-- VisualSeed : optional
+  VisualSearch ..> DominantColorIndex : F09 entry arbitration only

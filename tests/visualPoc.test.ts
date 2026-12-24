@@ -50,7 +50,7 @@ import {
   type PocReport,
   type VisualBox
 } from '../src/shared/visual'
-import { preprocessFromPath } from '../src/main/visual/preprocess'
+import { preprocessFromPath, type NativeImageFactory } from '../src/main/visual/preprocess'
 import { loadVisualSession, type OrtModuleLike } from '../src/main/visual/ortSession'
 
 const ROOT = path.resolve(__dirname, '..')
@@ -71,12 +71,23 @@ export interface PocGroundTruthQuery {
   groupId: string
   /** 框选局部查询的归一化 0..1 矩形；不填为整图查询 */
   box?: VisualBox
+  /** 弱标注集可逐查询指定正例（排除查询自身） */
+  positivesOverride?: string[]
 }
 
 export interface PocGroundTruth {
   apiVersion: 1
   groups: PocGroundTruthGroup[]
   queries: PocGroundTruthQuery[]
+  weakLabel?: boolean
+  disclaimer?: string
+}
+
+export interface PocRunResult extends PocReport {
+  weakLabel?: boolean
+  disclaimer?: string
+  /** 弱标注正例集时记录：这些召回数字仅作量级参考，不得判为人工正例闸门通过 */
+  weakLabelRefOnly?: boolean
 }
 
 export interface RunVisualPocOptions {
@@ -87,6 +98,8 @@ export interface RunVisualPocOptions {
   threads?: number
   /** 单测可注入假 ORT（仅用于验证统计管线，不得冒充 POC 实测） */
   ortLoader?: (moduleName: string) => OrtModuleLike
+  /** 注入与生产同源（electron.nativeImage）的预解码缓存工厂；仅 POC 实测使用 */
+  nativeImageFactory?: NativeImageFactory
   /** 指定则把报告 JSON 落盘 */
   outputPath?: string
 }
@@ -113,6 +126,8 @@ export function detectPocMachine(): PocMachineInfo {
     platform: os.platform(),
     osRelease: os.release(),
     cpuModel: cpus[0]?.model ?? 'unknown',
+    // Node `os.cpus()` 在 Windows 返回逻辑处理器条目数；物理核数需 WMI/PowerShell 另读，
+    // 这里两字段统一取逻辑核数，不虚报物理核（QA 2026-12-24 报告口径）
     cpuCores: cpus.length,
     cpuLogicalProcessors: cpus.length,
     totalMemoryGB,
@@ -303,7 +318,7 @@ export function reproduciblePocCommands(): string[] {
 /**
  * POC 主执行器：条件齐全则真跑 CPU 推理 + 统计；缺条件则诚实返回 not-measured。
  */
-export async function runVisualPoc(options: RunVisualPocOptions): Promise<PocReport> {
+export async function runVisualPoc(options: RunVisualPocOptions): Promise<PocRunResult> {
   const machine = detectPocMachine()
   const coverDirs = options.coverDirs ?? defaultCoverDirs()
   const covers = discoverCoverSamples(coverDirs)
@@ -321,8 +336,9 @@ export async function runVisualPoc(options: RunVisualPocOptions): Promise<PocRep
     gaps.push(`缺少人工正例标注集（20 组 × 100 查询 + 框选局部）：IDBOX_POC_GROUND_TRUTH 未指向有效 JSON`)
   }
 
-  if (gaps.length > 0 || !modelPath || !groundTruthPath) {
-    const report: PocReport = {
+  // 只有模型或正例集缺失才无法实测；封面不足仍可跑真实推理并如实标注 ① 未过
+  if (!modelPath || !fs.existsSync(modelPath) || !groundTruthPath || !fs.existsSync(groundTruthPath)) {
+    const report: PocRunResult = {
       status: 'not-measured',
       machine,
       gates: buildGateVerdicts(undefined, gaps),
@@ -352,7 +368,7 @@ export async function runVisualPoc(options: RunVisualPocOptions): Promise<PocRep
   const encodeMs: number[] = []
   for (let i = 0; i < covers.length; i++) {
     const t0 = performance.now()
-    const tensor = preprocessFromPath(covers[i]!)
+    const tensor = preprocessFromPath(covers[i]!, { nativeImageFactory: options.nativeImageFactory })
     const vec = await session.encode(tensor, VISUAL_INPUT_SIZE)
     encodeMs.push(performance.now() - t0)
     corpus.set(vec, i * VISUAL_DIM)
@@ -370,8 +386,12 @@ export async function runVisualPoc(options: RunVisualPocOptions): Promise<PocRep
   for (const q of gt.queries) {
     const group = groupMap.get(q.groupId)
     if (!group) continue
-    const positives = group.positives.filter((p) => coverSet.has(p))
-    const tensor = preprocessFromPath(q.queryPath, q.box ? { box: q.box } : undefined)
+    const positives = (q.positivesOverride ?? group.positives)
+      .filter((p) => coverSet.has(p) && p !== q.queryPath)
+    const tensor = preprocessFromPath(q.queryPath, {
+      ...(q.box ? { box: q.box } : {}),
+      nativeImageFactory: options.nativeImageFactory
+    })
     const qVec = await session.encode(tensor, VISUAL_INPUT_SIZE)
     const top = dotTopK(qVec, corpus, VISUAL_DIM, 20)
     const retrieved = top.map((t) => covers[t.index]!)
@@ -392,13 +412,24 @@ export async function runVisualPoc(options: RunVisualPocOptions): Promise<PocRep
     boxTop10HitRate: boxHits.length ? boxHits.filter(Boolean).length / boxHits.length : Number.NaN,
     extrapolatedIndex10kMinutes: extrapolateIndex10kMinutes(mean(encodeMs))
   }
-  const gates = buildGateVerdicts(metrics, gaps)
-  const report: PocReport = {
+  const gates = buildGateVerdicts(metrics, [])
+  const weakLabelRefOnly = gt.weakLabel === true
+  if (weakLabelRefOnly) {
+    for (const g of gates) {
+      if (g.id === 'recall' || g.id === 'boxLocal') {
+        g.detail = `弱标注参考（非人工正例集，不得判闸门通过）：${g.detail}`
+      }
+    }
+  }
+  const report: PocRunResult = {
     status: gates.every((g) => g.status === 'pass') ? 'pass' : 'fail',
     machine,
     gates,
-    gaps: [],
-    metrics
+    gaps,
+    metrics,
+    weakLabel: gt.weakLabel,
+    disclaimer: gt.disclaimer,
+    weakLabelRefOnly
   }
   if (options.outputPath) await fsp.writeFile(options.outputPath, JSON.stringify(report, null, 2), 'utf8')
   return report
@@ -473,12 +504,22 @@ describe('本机 POC 条件审计（硬闸门逐条状态，不编造数字）',
   })
 
   it('缺少模型/正例集/2000 封面时返回 not-measured，并打印可复现命令', async () => {
-    const report = await runVisualPoc({
-      // 刻意不传模型与正例集，验证「缺条件绝不把占位数据当通过」这条铁律
-      coverDirs: defaultCoverDirs(),
-      modelPath: undefined,
-      groundTruthPath: undefined
-    })
+    // 真实实测运行时环境变量会指向有效模型/正例集；本用例刻意清空以验证「缺条件绝不把占位数据当通过」
+    const savedModel = process.env['IDBOX_POC_MODEL']
+    const savedGround = process.env['IDBOX_POC_GROUND_TRUTH']
+    delete process.env['IDBOX_POC_MODEL']
+    delete process.env['IDBOX_POC_GROUND_TRUTH']
+    let report: PocRunResult
+    try {
+      report = await runVisualPoc({
+        coverDirs: defaultCoverDirs(),
+        modelPath: undefined,
+        groundTruthPath: undefined
+      })
+    } finally {
+      if (savedModel !== undefined) process.env['IDBOX_POC_MODEL'] = savedModel
+      if (savedGround !== undefined) process.env['IDBOX_POC_GROUND_TRUTH'] = savedGround
+    }
     expect(report.status).toBe('not-measured')
     expect(report.gates).toHaveLength(5)
     expect(report.gates.every((g) => g.status === 'not-measured')).toBe(true)
@@ -660,4 +701,116 @@ describe('verify-visual-ext.cjs 契约校验（合成夹具，非真实模型包
     expect(r.status).toBe(1)
     expect(r.out).toContain('字节数')
   })
+})
+
+// ── 4. 真实 POC 实测（仅 IDBOX_POC_REAL_RUN=1 时执行）──────────────────
+
+describe('F01 POC 真实 CPU 实测（需完整条件，绝不编造）', () => {
+  it('ORT CPU provider 4 线程 + 真实模型 + 真实封面 + 弱标注正例集', async () => {
+    if (process.env['IDBOX_POC_REAL_RUN'] !== '1') {
+      console.log('[POC 真实实测] 未设置 IDBOX_POC_REAL_RUN=1，跳过真实推理')
+      return
+    }
+    const { createRequire } = await import('node:module')
+    const ortModulePath = process.env['IDBOX_POC_ORT_MODULE']
+    const cacheDir = process.env['IDBOX_POC_DECODE_CACHE']
+    const outputPath = process.env['IDBOX_POC_OUTPUT']
+    if (!ortModulePath || !cacheDir) throw new Error('真实实测需要 IDBOX_POC_ORT_MODULE 与 IDBOX_POC_DECODE_CACHE')
+
+    // 工程师已修复 src/main/visual/ortSession.ts 的输出张量选择（优先 pooler_output），
+    // 且 poc-native-image-cache.cjs 已按 Electron 33 裸 RGBA Buffer 形态提供 toBitmap()；
+    // 因此这里直传真实 ORT 模块，全程跑未做任何适配的生产 src/main/visual/* 代码。
+    const ort = createRequire(__filename)(ortModulePath) as OrtModuleLike
+    const ortLoader = (): OrtModuleLike => ort
+    const { createCachedNativeImageFactory } = createRequire(__filename)(
+      path.join(ROOT, 'scripts', 'poc-native-image-cache.cjs')
+    ) as {
+      createCachedNativeImageFactory: (dir: string) => { nativeImage: NativeImageFactory; decodeStats: { count: number; totalMs: number; avgMs: number } }
+    }
+    const cached = createCachedNativeImageFactory(cacheDir)
+    const report = await runVisualPoc({
+      coverDirs: defaultCoverDirs(),
+      modelPath: process.env['IDBOX_POC_MODEL'],
+      groundTruthPath: process.env['IDBOX_POC_GROUND_TRUTH'],
+      threads: Number(process.env['IDBOX_POC_THREADS'] || 4),
+      ortLoader,
+      nativeImageFactory: cached.nativeImage,
+      outputPath
+    })
+
+    console.log('\n[POC 真实 CPU 实测]')
+    console.log(`  机器: ${report.machine.cpuModel} / ${report.machine.cpuLogicalProcessors} 逻辑核 / ${report.machine.totalMemoryGB} GB RAM / ${report.machine.platform} ${report.machine.osRelease}`)
+    console.log(`  provider=${report.machine.provider} / threads=${process.env['IDBOX_POC_THREADS'] || 4}`)
+    console.log(`  Electron nativeImage 预解码缓存: ${cached.decodeStats.count} 张，合计 ${cached.decodeStats.totalMs.toFixed(1)} ms，均值 ${cached.decodeStats.avgMs.toFixed(2)} ms/张`)
+    if (report.metrics) {
+      for (const [k, v] of Object.entries(report.metrics)) console.log(`  ${k}=${typeof v === 'number' ? v.toFixed(4) : v}`)
+    }
+    for (const g of report.gates) console.log(`  闸门 ${g.id}: status=${g.status} measured=${g.measured} threshold=${g.threshold} | ${g.detail}`)
+    for (const gap of report.gaps) console.log(`  [缺口] ${gap}`)
+    expect(report.metrics).toBeDefined()
+    expect(report.gates).toHaveLength(5)
+  }, 600000)
+
+  it('回归验证：Electron 33 裸 Buffer toBitmap + 真实 ORT pooler_output 输出（无夹具适配）', async () => {
+    if (process.env['IDBOX_POC_REAL_RUN'] !== '1') return
+    const { createRequire } = await import('node:module')
+    const { createHash } = await import('node:crypto')
+    const ortModulePath = process.env['IDBOX_POC_ORT_MODULE']
+    const cacheDir = process.env['IDBOX_POC_DECODE_CACHE']
+    const modelPath = process.env['IDBOX_POC_MODEL']
+    const groundTruthPath = process.env['IDBOX_POC_GROUND_TRUTH']
+    if (!ortModulePath || !cacheDir || !modelPath || !groundTruthPath) {
+      throw new Error('回归验证需要 IDBOX_POC_ORT_MODULE / IDBOX_POC_DECODE_CACHE / IDBOX_POC_MODEL / IDBOX_POC_GROUND_TRUTH')
+    }
+    const gt = loadGroundTruth(groundTruthPath)
+    if (!gt.ok) throw new Error(gt.reason)
+    const sample = gt.data.queries[0]!.queryPath
+    const key = createHash('sha1').update(sample).digest('hex')
+    const cacheIndex = JSON.parse(fs.readFileSync(path.join(cacheDir, 'index.json'), 'utf8')) as {
+      items: Record<string, { w: number; h: number }>
+    }
+    const dims = cacheIndex.items[key]
+    if (!dims) throw new Error(`解码缓存缺失：${sample}`)
+
+    // 模拟 Electron 33：toBitmap() 返回裸 RGBA Buffer，getSize() 提供宽高
+    const electron33Factory: NativeImageFactory = {
+      createFromPath: (p) => {
+        const k = createHash('sha1').update(p).digest('hex')
+        const raw256 = fs.readFileSync(path.join(cacheDir, `${k}.r256`))
+        const rawFull = fs.readFileSync(path.join(cacheDir, `${k}.raw`))
+        return {
+          getSize: () => ({ width: dims.w, height: dims.h }),
+          resize: (o) => {
+            const bm = {
+              getSize: () => ({ width: o.width, height: o.height }),
+              toBitmap: () => new Uint8Array(raw256.buffer, raw256.byteOffset, raw256.byteLength)
+            }
+            return bm
+          },
+          toBitmap: () => new Uint8Array(rawFull.buffer, rawFull.byteOffset, rawFull.byteLength)
+        }
+      }
+    }
+    const tensor = preprocessFromPath(sample, { nativeImageFactory: electron33Factory })
+    expect(tensor).toHaveLength(3 * VISUAL_INPUT_SIZE * VISUAL_INPUT_SIZE)
+    const boxTensor = preprocessFromPath(sample, {
+      box: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
+      nativeImageFactory: electron33Factory
+    })
+    expect(boxTensor).toHaveLength(3 * VISUAL_INPUT_SIZE * VISUAL_INPUT_SIZE)
+
+    // 真实 ORT 模块直传（不做 pooler_output → output 映射）
+    const realOrt = createRequire(__filename)(ortModulePath) as OrtModuleLike
+    const session = await loadVisualSession({ modelPath, threads: 4, ortLoader: () => realOrt })
+    try {
+      const vec = await session.encode(tensor, VISUAL_INPUT_SIZE)
+      expect(vec).toHaveLength(VISUAL_DIM)
+      let normSq = 0
+      for (const v of vec) normSq += v * v
+      expect(Math.sqrt(normSq)).toBeCloseTo(1, 4)
+    } finally {
+      session.dispose()
+    }
+    console.log('\n[POC 修复回归] Electron 33 裸 Buffer toBitmap + 真实 ORT pooler_output → 768 维 L2 归一化向量，通过')
+  }, 120000)
 })

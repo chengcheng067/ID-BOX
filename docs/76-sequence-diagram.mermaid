@@ -1,0 +1,42 @@
+%% docs/76 — V1.5 F04：插件 → 词表 → 主程序汇总打包
+sequenceDiagram
+  autonumber
+  participant U as 设计师
+  participant SU as 插件 loader.rb / project_usage.rb
+  participant REG as idbox_project_folders.json
+  participant SIDECAR as 资产文件夹/.idbox-used.json
+  participant APP as 主程序 projectUsed.ts / projectUsedExport.ts
+  participant R as 渲染层 VisualDropZone/SelectionListDialog
+
+  Note over APP,REG: 启动与每次 settings:set(homePinnedFolders)
+  APP->>REG: 原子写已登记项目文件夹镜像
+  APP->>REG: 汇总后写 skp 归属表（去重用）
+
+  U->>SU: 双击插入模型（place 成功）
+  SU->>SU: UsageLog.record_insert(record)（原全局计数通道，保持不变）
+  SU->>REG: 读项目文件夹镜像 + skp 归属表
+  alt 镜像缺失/无归属/未保存模型
+    SU-->>U: 不写词表；未登记时一次轻提示（status_text）
+  else .skp 落在已登记项目文件夹内
+    SU->>SU: 归一化路径 → within_root? → 最长匹配根 = projectFolder
+    SU->>SU: skpIdentity=sha256(归一化路径)；skpFingerprint=sha256(字节)
+    SU->>SIDECAR: 查 (skpIdentity,assetId) 与归属冲突
+    alt 已存在或归属冲突
+      SU->>SU: 跳过写入（幂等）
+    else 新记录
+      SU->>SIDECAR: .tmp 原子写 → rename（失败静默删 tmp）
+    end
+  end
+  SU-->>U: 插入成功返回（词表失败绝不打断插入）
+
+  U->>R: 首页钉选项目卡右键「查看本项目已用素材」
+  R->>APP: projectUsed:collect {pinId}
+  APP->>APP: 按 id 从 settings 解析 projectFolder（不放宽白名单）
+  APP->>SIDECAR: 遍历四层资产文件夹读词表，跳过自身排除项
+  APP->>APP: 归属冲突裁决（最早 at 胜）+ 按 assetId 去重
+  APP-->>R: ProjectUsedAsset[] 预览清单
+  U->>R: 「打包本项目已用素材」+ 勾「附带选款清单」
+  R->>APP: projectUsed:export {pinId,destPath,includeList}
+  APP->>APP: shared/selectionList.ts 渲染清单（F03 同一渲染器）
+  APP->>APP: createArchiverZipWriter 流式 ZIP64（明文 relFolder 铺开）
+  APP-->>R: projectUsed:exportProgress / PackageExportResult
