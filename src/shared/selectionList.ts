@@ -17,7 +17,7 @@
  * - CSV 带 UTF-8 BOM（`\uFEFF`），Excel 打开中文不乱码。
  */
 
-export type SelectionListFormat = 'html' | 'csv' | 'pdf'
+export type SelectionListFormat = 'html' | 'csv' | 'pdf' | 'xlsx'
 
 export type SelectionListFieldKey =
   | 'cover'
@@ -94,7 +94,7 @@ export function safeCoverDataUrl(url: string | undefined): string | null {
 const PLACEHOLDER_COVER =
   'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2MCIgaGVpZ2h0PSI2MCI+PHJlY3Qgd2lkdGg9IjYwIiBoZWlnaHQ9IjYwIiBmaWxsPSIjZTNlNWU5Ii8+PC9zdmc+'
 
-function normalizeFields(fields: readonly SelectionListFieldKey[]): SelectionListFieldKey[] {
+export function normalizeFields(fields: readonly SelectionListFieldKey[]): SelectionListFieldKey[] {
   const valid = new Set<string>(SELECTION_LIST_FIELDS.map((f) => f.key))
   const picked = (Array.isArray(fields) ? fields : DEFAULT_SELECTION_LIST_FIELDS).filter((k) =>
     valid.has(k)
@@ -102,7 +102,7 @@ function normalizeFields(fields: readonly SelectionListFieldKey[]): SelectionLis
   return picked.length > 0 ? picked : [...DEFAULT_SELECTION_LIST_FIELDS]
 }
 
-function cellText(item: SelectionListItem, key: SelectionListFieldKey): string {
+export function cellText(item: SelectionListItem, key: SelectionListFieldKey): string {
   switch (key) {
     case 'name':
       return item.name ?? ''
@@ -197,7 +197,7 @@ export function renderSelectionListCsv(
 }
 
 /** 清单标题 → 安全文件名（去 Windows 非法字符） */
-export function selectionListFileName(title: string, ext: 'html' | 'csv' | 'pdf'): string {
+export function selectionListFileName(title: string, ext: 'html' | 'csv' | 'pdf' | 'xlsx'): string {
   const safe = String(title || 'IDBOX-选款清单')
     .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
     .trim()

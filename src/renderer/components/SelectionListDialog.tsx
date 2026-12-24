@@ -133,14 +133,20 @@ export function SelectionListDialog({ ids, onClose }: { ids: string[]; onClose: 
         <div className="sl-row">
           <span className="sl-label">格式</span>
           <div className="sl-chips">
-            {(['html', 'csv', 'pdf'] as const).map((f) => (
+            {(['html', 'csv', 'pdf', 'xlsx'] as const).map((f) => (
               <button
                 key={f}
                 type="button"
                 className={`sl-chip ${format === f ? 'is-active' : ''}`}
                 onClick={() => setFormat(f)}
               >
-                {f === 'html' ? 'HTML 单文件（断网可看）' : f === 'csv' ? 'CSV 表格（UTF-8 BOM）' : 'PDF（打印同一模板）'}
+                {f === 'html'
+                  ? 'HTML 单文件（断网可看）'
+                  : f === 'csv'
+                    ? 'CSV 表格（UTF-8 BOM）'
+                    : f === 'pdf'
+                      ? 'PDF（打印同一模板）'
+                      : 'Excel 工作簿（.xlsx，内嵌封面图）'}
               </button>
             ))}
           </div>

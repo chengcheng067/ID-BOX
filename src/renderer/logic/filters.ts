@@ -494,9 +494,14 @@ export function matchesResolution(a: Asset, bucket: ResolutionBucket | null): bo
  * 注意 `filtersFromSavedView` 之后还叠了一层 `normalizeFiltersForAllView`
  * （「全部」视图独有的三个无入口维度），两者分工见该函数的注释。
  */
-/** F09 主色维度是否在该视图开放（材质族：texture / material） */
+/**
+ * F09 主色维度是否在该视图开放（材质族：texture / material / 侧栏「材质」分组 materialGroup）。
+ * ⚠️ 漏 `materialGroup` 的教训（2026-12-25 用户实测「没看到在哪触发」）：侧栏「材质」节点
+ * 的 filters.kind 是分组哨兵 materialGroup，不是 texture/material；只认后两者时，
+ * 从首页/侧栏点「材质」进来看不到「主色（自动）」入口，只有点进「贴图」「材质预设」才见。
+ */
 export function isDominantColorViewKind(kind: KindFilter): boolean {
-  return kind === 'texture' || kind === 'material'
+  return kind === 'texture' || kind === 'material' || kind === 'materialGroup'
 }
 
 export function sanitizeFiltersForKind(f: Filters): Filters {

@@ -14,11 +14,13 @@
  */
 
 import fs from 'node:fs/promises'
+import { createWriteStream } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { logError } from './logger'
+import { buildSelectionListXlsxEntries } from './selectionListXlsx'
 import {
   DEFAULT_SELECTION_LIST_FIELDS,
   renderSelectionListCsv,
@@ -59,8 +61,8 @@ function loadElectron(): typeof import('electron') {
 
 /** 默认保存对话框：按格式过滤扩展名 */
 async function defaultPickSavePath(defaultPath: string, format: SelectionListFormat): Promise<string | null> {
-  const ext = format === 'html' ? 'html' : format === 'csv' ? 'csv' : 'pdf'
-  const label = format === 'html' ? 'HTML 网页' : format === 'csv' ? 'CSV 表格' : 'PDF 文档'
+  const ext = format === 'html' ? 'html' : format === 'csv' ? 'csv' : format === 'xlsx' ? 'xlsx' : 'pdf'
+  const label = format === 'html' ? 'HTML 网页' : format === 'csv' ? 'CSV 表格' : format === 'xlsx' ? 'Excel 工作簿' : 'PDF 文档'
   const r = await loadElectron().dialog.showSaveDialog({
     title: '导出选款清单',
     defaultPath,
@@ -95,6 +97,39 @@ async function defaultRenderPdf(html: string, tmpHtmlPath: string): Promise<Buff
   } finally {
     win.destroy()
   }
+}
+
+/** 把 xlsx 部件写成 zip（archiver，store；内容已是压缩格式，无需再 deflate） */
+async function writeXlsx(tmpPath: string, entries: { name: string; data: Buffer }[]): Promise<void> {
+  type ArchiverLite = {
+    pipe(dest: NodeJS.WritableStream): unknown
+    on(event: string, listener: (...args: unknown[]) => void): unknown
+    append(source: Buffer, options: { name: string; store?: boolean }): void
+    finalize(): unknown
+  }
+  const base = typeof __filename === 'string' ? __filename : path.join(process.cwd(), 'index.cjs')
+  const mod = createRequire(base)('archiver') as
+    | ((format: 'zip', opts?: Record<string, unknown>) => ArchiverLite)
+    | { create?: (format: 'zip', opts?: Record<string, unknown>) => ArchiverLite }
+  const factory = typeof mod === 'function' ? mod : mod.create
+  if (!factory) throw new Error('archiver 模块不可用')
+  const archive = factory('zip', { store: true, zlib: { level: 0 } })
+  await new Promise<void>((resolve, reject) => {
+    const out = createWriteStream(tmpPath)
+    let settled = false
+    const finish = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      fn()
+    }
+    out.on('close', () => finish(resolve))
+    out.on('error', (e) => finish(() => reject(e instanceof Error ? e : new Error(String(e)))))
+    archive.on('error', (e) => finish(() => reject(e instanceof Error ? e : new Error(String(e)))))
+    archive.on('warning', () => {})
+    archive.pipe(out)
+    for (const e of entries) archive.append(e.data, { name: e.name, store: true })
+    void archive.finalize()
+  })
 }
 
 /** 从 `<userData>/thumbs/<name>` 读封面生成内嵌 data URL（只读，零外发） */
@@ -153,7 +188,7 @@ export async function exportSelectionList(
     return { ok: false, error: message }
   }
 
-  if (format !== 'html' && format !== 'csv' && format !== 'pdf') {
+  if (format !== 'html' && format !== 'csv' && format !== 'pdf' && format !== 'xlsx') {
     return fail('不支持的清单格式')
   }
   if (items.length === 0) return fail('请先选择至少一条素材')
@@ -181,6 +216,8 @@ export async function exportSelectionList(
       if (format === 'pdf') {
         const pdf = await (deps.renderPdf ?? defaultRenderPdf)(html, tmpHtml)
         await fs.writeFile(tmpDest, pdf)
+      } else if (format === 'xlsx') {
+        await writeXlsx(tmpDest, buildSelectionListXlsxEntries(title, fields, embedded))
       } else {
         await fs.writeFile(tmpDest, content!)
       }
@@ -199,6 +236,6 @@ export async function exportSelectionList(
 
 /** 便捷默认名（供主进程 IPC 构造 defaultPath） */
 export function defaultSelectionListPath(downloadsDir: string, format: SelectionListFormat, title = 'IDBOX-选款清单'): string {
-  const ext = format === 'html' ? 'html' : format === 'csv' ? 'csv' : 'pdf'
+  const ext = format === 'html' ? 'html' : format === 'csv' ? 'csv' : format === 'xlsx' ? 'xlsx' : 'pdf'
   return path.join(downloadsDir, selectionListFileName(title, ext))
 }

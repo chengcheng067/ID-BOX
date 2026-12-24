@@ -28,7 +28,7 @@ import {
   sortByDominantColorDistance,
   type DominantColorCache
 } from '../src/renderer/logic/colorFilter'
-import { DEFAULT_FILTERS, snapshotFilters, filtersFromSavedView } from '../src/renderer/logic/filters'
+import { DEFAULT_FILTERS, snapshotFilters, filtersFromSavedView, isDominantColorViewKind, sanitizeFiltersForKind } from '../src/renderer/logic/filters'
 import { COLOR_TAGS } from '../src/shared/types'
 import type { ColorFamily } from '../src/shared/visual'
 import type { Asset } from '../src/shared/types'
@@ -266,5 +266,25 @@ describe('F09 · colorIndex 缓存 / salt 标脏 / 暂停续跑', () => {
     const r2 = await extractReferenceColor({ source: 'buffer', buffer: new Uint8Array(0) }, {})
     expect(r2.ok).toBe(false)
     expect(emptyColorIndex().entries).toEqual({})
+  })
+})
+
+describe('F09 · 入口可见性（2026-12-25 修：材质分组 materialGroup 也要显示「主色（自动）」）', () => {
+  it('isDominantColorViewKind：texture / material / materialGroup 为真；model / hdri / all 等为假', () => {
+    expect(isDominantColorViewKind('texture')).toBe(true)
+    expect(isDominantColorViewKind('material')).toBe(true)
+    // 侧栏「材质」节点是分组哨兵 materialGroup（{texture, material}）——漏它时首页点进「材质」看不到入口
+    expect(isDominantColorViewKind('materialGroup')).toBe(true)
+    for (const kind of ['all', 'model', 'cad', 'hdri', 'd5a', 'other'] as const) {
+      expect(isDominantColorViewKind(kind)).toBe(false)
+    }
+  })
+
+  it('切到材质分组视图时保留主色筛选值；切到模型视图才清掉', () => {
+    const base = { ...DEFAULT_FILTERS, kind: 'materialGroup' as const, dominantColorFamily: 'warm-wood' as const }
+    expect(sanitizeFiltersForKind(base).dominantColorFamily).toBe('warm-wood')
+    expect(sanitizeFiltersForKind({ ...base, kind: 'texture' as const }).dominantColorFamily).toBe('warm-wood')
+    expect(sanitizeFiltersForKind({ ...base, kind: 'material' as const }).dominantColorFamily).toBe('warm-wood')
+    expect(sanitizeFiltersForKind({ ...base, kind: 'model' as const }).dominantColorFamily).toBeNull()
   })
 })
