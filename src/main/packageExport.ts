@@ -49,6 +49,7 @@ import {
   type PortableAssetFile
 } from '../shared/packageFormat'
 import type { Asset, AssetKind } from '../shared/types'
+import { isUsedSidecar } from '../shared/usedVocabulary'
 
 // ── 常量 ────────────────────────────────────────────────────────────────────
 
@@ -162,6 +163,8 @@ export async function* walkLibraryFiles(root: string): AsyncGenerator<string> {
         if (SKIP_DIR_NAMES.has(entry.name)) continue
         yield* recurse(path.join(dir, entry.name))
       } else if (entry.isFile()) {
+        // F04 词表侧车排除（docs/76 §3.2:124、§5.1:333）：不进整库包白名单
+        if (isUsedSidecar(entry.name)) continue
         yield path.relative(root, path.join(dir, entry.name)).split(path.sep).join('/')
       }
     }

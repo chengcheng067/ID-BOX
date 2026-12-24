@@ -149,7 +149,14 @@ export async function loadVisualSession(options: LoadVisualSessionOptions): Prom
         [VISUAL_INPUT_TENSOR_NAME]: new ort.Tensor('float32', tensor, [1, 3, size, size])
       }
       const outputs = await session.run(feeds)
-      const out = outputs['output'] ?? outputs[Object.keys(outputs)[0] ?? '']
+      // onnx-community/siglip2-base-patch16-256-ONNX 的 vision_model_quantized 输出：
+      // pooler_output [1,768]（我们要的池化向量） + last_hidden_state [1,256,768]（patch 序列）。
+      // 显式优先 pooler_output，绝不能落到 [1,256,768] 上误报维度不符。
+      const preferred = ['pooler_output', 'image_embeds', 'output', 'embeddings']
+      const dimMatch = Object.values(outputs).find((t) => t && t.data.length === VISUAL_DIM)
+      const out = preferred
+        .map((name) => outputs[name])
+        .find((t) => t && t.data.length === VISUAL_DIM) ?? dimMatch ?? outputs['output'] ?? Object.values(outputs)[0]
       if (!out) throw new Error('ORT 会话未返回任何输出张量')
       const vec = out.data instanceof Float32Array ? out.data : new Float32Array(out.data)
       if (vec.length !== VISUAL_DIM) {

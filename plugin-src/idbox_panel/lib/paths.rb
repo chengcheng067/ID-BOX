@@ -7,15 +7,19 @@
 #   - Paths：多候选支持目录 + 插件数据目录 + isWithinRoot 等价越界校验（docs/39 §4.1#8）；
 #   - Diagnostics：建窗失败时的诊断落点（用户 2026-11-05 批准，只在建窗失败时调用）。
 #
-# ⚠️ 写盘点（2026-11-09 经主理人批准的有意松绑，docs/48 §7；2026-11 增补第③点）：
-#   全包有**且仅有三个**写盘落点 ——
+# ⚠️ 写盘点（2026-11-09 经主理人批准的有意松绑，docs/48 §7；2026-11 增补第③点；
+#   V1.5 F04 用户定案增补第④点）：
+#   全包有**且仅有四个**写盘落点 ——
 #     ① 本文件的 `Diagnostics.write` → %TEMP%\idbox_panel_diag.txt（仅建窗失败）；
 #     ② lib/exporter.rb → %APPDATA%\idbox_export\（仅「导出至 IDBOX」的作业产物）；
 #     ③ lib/usage_log.rb → %APPDATA%\idbox_export\usage\（仅「插入一次 = 用过一次」的
-#        一条使用记录，几十字节、原子写、失败静默）。
-#   除此之外一律不写：**绝不写库目录、绝不写 %APPDATA%\idbox\plugin\、绝不改动任何既有资产文件**。
+#        一条使用记录，几十字节、原子写、失败静默）；
+#     ④ lib/project_usage.rb → 已入库模型文件夹内**唯一固定名侧车** `.idbox-used.json`
+#        （V1.5 F04 用户明确授权的唯一例外：只写这一个 JSON，不动模型本体 / index.json /
+#        目录结构；归属校验读主程序只读镜像，失败静默，见 docs/75 §2 F04:187）。
+#   除此之外一律不写：**绝不写用户项目文件夹、绝不写 %APPDATA%\idbox\plugin\、绝不改动任何既有资产文件**。
 #   `export_root` / `inbox_dir` 是落点②的**唯一定义处**，`export_root` 同时是落点③的根
-#   （exporter.rb / usage_log.rb 都不得自己拼 `%APPDATA%`）。
+#   （exporter.rb / usage_log.rb / project_usage.rb 都不得自己拼 `%APPDATA%`）。
 #
 # ⚠️ A7 纪律：本文件顶层必须在 `module IDBoxPanel` 内、无全局变量；
 # `Paths` 保持 `module_function`（`def self.` 语义）—— 冒烟场景 B（smoke:116-122）

@@ -4,16 +4,21 @@ import path from 'node:path'
 import type { AssetFile } from '../shared/types'
 import { IGNORED_NAMES, isJunkFileName, kindOfExt } from '../shared/classify'
 import { INBOX_MANIFEST_FILE, INBOX_MANIFEST_MAX_BYTES, isInboxManifestJson } from '../shared/inbox'
+import { isUsedSidecar } from '../shared/usedVocabulary'
 
 /** 库内暂存目录名（与库根同盘，保证 moveDir 是同盘 rename O(1)） */
 export const STAGING_DIR = '.staging'
 
 /**
- * 文件级过滤器：系统垃圾（IGNORED_NAMES） + 下载站杂质（isJunkFileName）。
+ * 文件级过滤器：系统垃圾（IGNORED_NAMES） + 下载站杂质（isJunkFileName）
+ * + F04 词表侧车 `.idbox-used.json`（`isUsedSidecar`）。
+ *
+ * 一处覆盖 rescan / importer / extractor 的 `walkFiles`：侧车绝不进 `files[]`、
+ * 绝不被当成新资产、绝不被当成普通文件打包带出（docs/76 §5.1:333）。
  * 目录不过滤——杂质判定只针对文件（知末的垃圾都是文件）。
  */
 function isSkippedFile(name: string): boolean {
-  return IGNORED_NAMES.has(name.toLowerCase()) || isJunkFileName(name)
+  return IGNORED_NAMES.has(name.toLowerCase()) || isJunkFileName(name) || isUsedSidecar(name)
 }
 
 /** 递归收集文件（相对 base 的 posix 路径），跳过系统垃圾与下载站杂质 */

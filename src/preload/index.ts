@@ -55,7 +55,19 @@ import {
   type ProjectCreateInput,
   type ProjectCreateResult,
   type TemplateScanInput,
-  type TemplateScanResult
+  type TemplateScanResult,
+  type ColorExtractReferencePayload,
+  type ColorExtractReferenceResult,
+  type ColorGetCacheResult,
+  type ColorIndexPausePayload,
+  type ColorIndexProgressPayload,
+  type ProjectUsedCollectPayload,
+  type ProjectUsedCollectResult,
+  type ProjectUsedExportPayload,
+  type ProjectUsedExportPickPayload,
+  type ProjectUsedExportResult,
+  type SelectionListExportPayload,
+  type SelectionListExportResult
 } from '../shared/ipc'
 import type { ProbedImageSize } from '../shared/imageSize'
 import type {
@@ -970,7 +982,49 @@ const api = {
    * 的守卫（store.ts `ensureMissingThumbs` 头部）同一口径。
    */
   devAssetsSave: (assets: unknown[]): Promise<void> =>
-    ipcRenderer.invoke(IPC.devAssetsSave, assets)
+    ipcRenderer.invoke(IPC.devAssetsSave, assets),
+
+  // ── V1.5 T02：F03 / F09 / F04 通道（全部永不 reject，失败在 error 字段）──────
+  /** F03：导出选款清单（HTML / CSV / PDF） */
+  selectionExportList: (payload: SelectionListExportPayload): Promise<SelectionListExportResult> =>
+    ipcRenderer.invoke(IPC.selectionExportList, payload),
+  /** F04：按 pinId 汇总本项目已用素材 */
+  projectUsedCollect: (payload: ProjectUsedCollectPayload): Promise<ProjectUsedCollectResult> =>
+    ipcRenderer.invoke(IPC.projectUsedCollect, payload),
+  /** F04：弹保存对话框定本项目包落点 */
+  projectUsedExportPick: (payload: ProjectUsedExportPickPayload): Promise<string | null> =>
+    ipcRenderer.invoke(IPC.projectUsedExportPick, payload),
+  /** F04：流式 ZIP64 打包本项目已用素材 */
+  projectUsedExport: (payload: ProjectUsedExportPayload): Promise<ProjectUsedExportResult> =>
+    ipcRenderer.invoke(IPC.projectUsedExport, payload),
+  /** F04：订阅打包进度；返回退订函数 */
+  onProjectUsedExportProgress: (cb: (ev: PackageExportProgressEvent) => void): (() => void) => {
+    const handler = (_: unknown, ev: PackageExportProgressEvent) => cb(ev)
+    ipcRenderer.on(IPC.projectUsedExportProgress, handler)
+    return () => {
+      ipcRenderer.off(IPC.projectUsedExportProgress, handler)
+    }
+  },
+  /** F04：取消在途打包 */
+  projectUsedExportCancel: (): void => {
+    ipcRenderer.send(IPC.projectUsedExportCancel)
+  },
+  /** F09：从参考图提取主色系 */
+  colorExtractFromReference: (payload: ColorExtractReferencePayload): Promise<ColorExtractReferenceResult> =>
+    ipcRenderer.invoke(IPC.colorExtractFromReference, payload),
+  /** F09：读取主色缓存 */
+  colorGetCache: (): Promise<ColorGetCacheResult> => ipcRenderer.invoke(IPC.colorGetCache),
+  /** F09：暂停 / 续跑后台主色索引 */
+  colorIndexPause: (payload: ColorIndexPausePayload): Promise<{ ok: true; paused: boolean }> =>
+    ipcRenderer.invoke(IPC.colorIndexPause, payload),
+  /** F09：订阅主色索引进度；返回退订函数 */
+  onColorIndexProgress: (cb: (ev: ColorIndexProgressPayload) => void): (() => void) => {
+    const handler = (_: unknown, ev: ColorIndexProgressPayload) => cb(ev)
+    ipcRenderer.on(IPC.colorIndexProgress, handler)
+    return () => {
+      ipcRenderer.off(IPC.colorIndexProgress, handler)
+    }
+  }
 }
 
 contextBridge.exposeInMainWorld('modvault', api)

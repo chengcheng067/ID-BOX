@@ -1494,6 +1494,7 @@ export function AssetGrid({
   const openReview = useVault((s) => s.openReview)
   /** 0.6.0 批量重命名：只做批量（单选走详情面板的单条改名，不在本功能范围） */
   const openRenameDialog = useVault((s) => s.openRenameDialog)
+  const openSelectionListDialog = useVault((s) => s.openSelectionListDialog)
   const [menu, setMenu] = useState<{ x: number; y: number; ids: string[] } | null>(null)
   /**
    * 空白处右键（刷新 / 清除筛选）。与 `menu`（资产卡片的菜单）**分开存**：
@@ -3243,6 +3244,13 @@ export function AssetGrid({
                   onClick={() => openRenameDialog(selectedIds)}
                 >
                   重命名…
+                </button>
+                <button
+                  className="btn-solid-lg"
+                  title="导出带封面与路径的选款清单（HTML / CSV / PDF）"
+                  onClick={() => openSelectionListDialog(selectedIds)}
+                >
+                  导出选款清单…
                 </button>
                 <button className="btn-danger-lg" onClick={() => requestDelete(selectedIds)}>
                   <IconTrash width={13} height={13} />

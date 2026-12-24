@@ -81,6 +81,12 @@ module IDBoxPanel
   #    加载顺序不构成问题；`Inserter` 侧还加了 `defined?(UsageLog)` 守卫。
   Sketchup.require 'idbox_panel/lib/usage_log'
 
+  # 序 9：`Sketchup.require 'idbox_panel/lib/project_usage'` —— V1.5 F04 项目级已用侧车
+  # （用户定案：只写已入库模型文件夹内的 `.idbox-used.json`，归属校验读主程序只读镜像，
+  #  全局计数通道 usage_log.rb 零改）。只依赖 core / paths / usage_log / stdlib json+digest，
+  #  运行期由 loader.rb 的 `defined?(ProjectUsage)` 守卫调用。
+  Sketchup.require 'idbox_panel/lib/project_usage'
+
   # ── 版本号（用户 2026-11-09：「插件版本号应与 ID BOX 本体保持一致」，docs/48 §6）──
   #
   # 【单一常量】插件包版本的字面量**只允许出现在 lib/core.rb 的 PLUGIN_VERSION 一处**，

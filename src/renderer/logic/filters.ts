@@ -33,6 +33,8 @@ import {
 } from '../../shared/classify'
 import { categoriesOf } from './category'
 import { isDeletedAsset } from './trashView'
+import { isColorFamily } from './colorFilter'
+import type { ColorFamily } from '../../shared/visual'
 
 /**
  * 中栏当前视图（C 线「最近删除」）：
@@ -114,6 +116,12 @@ export interface Filters {
    */
   colorTags: ColorTag[]
   /**
+   * V1.5 F09 主色（自动）：`ColorFamily | null`，与手工 `colorTags` 六档**完全分离**。
+   * 由封面自动提取的主色特征（`DominantColorFeature`）驱动，绝不写进 `colorTag`；
+   * 只有材质视图（texture / material）开放，'all' 视图归一化时清成 null。
+   */
+  dominantColorFamily: ColorFamily | null
+  /**
    * v0.4 体积区间（字节）：`null` = 该端不限。
    * 两端都 null = 不启用；**min > max 的非法区间也视为不启用**（不能把库筛成空，
    * 见 `activeSizeRange` —— 这是最容易踩的坑）。
@@ -177,6 +185,7 @@ export const DEFAULT_FILTERS: Filters = {
   styles: [],
   favoriteOnly: false,
   colorTags: [],
+  dominantColorFamily: null,
   minBytes: null,
   maxBytes: null,
   importedAfter: null,
@@ -485,6 +494,11 @@ export function matchesResolution(a: Asset, bucket: ResolutionBucket | null): bo
  * 注意 `filtersFromSavedView` 之后还叠了一层 `normalizeFiltersForAllView`
  * （「全部」视图独有的三个无入口维度），两者分工见该函数的注释。
  */
+/** F09 主色维度是否在该视图开放（材质族：texture / material） */
+export function isDominantColorViewKind(kind: KindFilter): boolean {
+  return kind === 'texture' || kind === 'material'
+}
+
 export function sanitizeFiltersForKind(f: Filters): Filters {
   const next: Filters = { ...f }
   if (!capsOfFilter(f.kind, 'resolution')) {
@@ -499,6 +513,8 @@ export function sanitizeFiltersForKind(f: Filters): Filters {
   // 模型格式维度与分辨率同一套机制：入口消失（材质 / HDR / 其他视图）→ 值清掉，
   // 否则「切到材质视图后网格里模型少了」且用户找不到原因。
   if (!capsOfFilter(f.kind, 'modelFormat')) next.modelFormat = null
+  // F09 主色只对材质族（texture / material）开放；模型 / HDR / 其他视图清掉
+  if (!isDominantColorViewKind(f.kind)) next.dominantColorFamily = null
   return next
 }
 
@@ -525,7 +541,8 @@ export function normalizeFiltersForAllView(f: Filters): Filters {
     minBytes: null,
     maxBytes: null,
     minResolution: null,
-    modelFormat: null
+    modelFormat: null,
+    dominantColorFamily: null
   }
 }
 
@@ -1199,6 +1216,8 @@ export function snapshotFilters(f: Filters): Record<string, unknown> {
     styles: [...n.styles],
     favoriteOnly: n.favoriteOnly,
     colorTags: [...n.colorTags],
+    // F09：null 时不写键，保证存量 SavedView 快照逐键不变（向后兼容）
+    ...(n.dominantColorFamily ? { dominantColorFamily: n.dominantColorFamily } : {}),
     minBytes: n.minBytes,
     maxBytes: n.maxBytes,
     importedAfter: n.importedAfter,
@@ -1233,6 +1252,9 @@ export function filtersFromSavedView(
   next.styles = textList(raw.styles)
   next.favoriteOnly = raw.favoriteOnly === true
   next.colorTags = colorTagList(raw.colorTags)
+  next.dominantColorFamily = isColorFamily(raw.dominantColorFamily)
+    ? (raw.dominantColorFamily as ColorFamily)
+    : null
   next.minBytes = nullableFiniteNumber(raw.minBytes)
   next.maxBytes = nullableFiniteNumber(raw.maxBytes)
   next.importedAfter = nullableFiniteNumber(raw.importedAfter)

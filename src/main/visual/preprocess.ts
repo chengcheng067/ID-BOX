@@ -36,8 +36,10 @@ export interface RgbaBitmap {
 /** Electron `nativeImage` 的最小结构签名（便于注入假实现做单测） */
 export interface NativeImageLike {
   getSize(): { width: number; height: number }
-  resize(options: { width: number; height: number; quality?: string }): NativeImageLike
-  toBitmap(): { width: number; height: number; data: Uint8Array }
+  /** 缩放后的实例可能只提供 getSize + toBitmap（POC 缓存桩），故这里可选 */
+  resize?(options: { width: number; height: number; quality?: string }): NativeImageLike
+  /** Electron 33 返回裸 RGBA Uint8Array/Buffer（w*h*4）；兼容旧对象形态 {width,height,data} */
+  toBitmap(): Uint8Array | { width: number; height: number; data: Uint8Array }
 }
 
 export interface NativeImageFactory {
@@ -196,14 +198,23 @@ export function preprocessFromPath(
 ): Float32Array {
   const size = opts?.size ?? VISUAL_INPUT_SIZE
   const factory = opts?.nativeImageFactory ?? loadNativeImageFactory()
-  const img = factory.createFromPath(filePath)
-  const bitmap = opts?.box
-    ? toRgbaBitmap(img.toBitmap())
-    : toRgbaBitmap(img.resize({ width: size, height: size, quality: 'good' }).toBitmap())
-  return preprocessRgba(bitmap, { ...opts, size })
+  const original = factory.createFromPath(filePath)
+  const source = opts?.box || !original.resize
+    ? original
+    : original.resize({ width: size, height: size, quality: 'good' })
+  const dims = source.getSize()
+  return preprocessRgba(toRgbaBitmap(source.toBitmap(), dims.width, dims.height), { ...opts, size })
 }
 
-function toRgbaBitmap(raw: { width: number; height: number; data: Uint8Array }): RgbaBitmap {
+/** Electron 33 `toBitmap()` 返回裸 RGBA 视图；宽高由 `img.getSize()` 提供，兼容旧对象形态 */
+export function toRgbaBitmap(
+  raw: Uint8Array | { width: number; height: number; data: Uint8Array },
+  width: number,
+  height: number
+): RgbaBitmap {
+  if (ArrayBuffer.isView(raw)) {
+    return { width, height, data: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) }
+  }
   return { width: raw.width, height: raw.height, data: raw.data }
 }
 

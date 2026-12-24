@@ -45,6 +45,8 @@ import {
   type SortKey
 } from './logic/filters'
 import { dedupeIds, pruneToVisible, selectRangeIds } from './logic/selection'
+import { filterByDominantColor, type DominantColorCache } from './logic/colorFilter'
+import type { DominantColorFeature } from '../shared/visual'
 import { isDeletedAsset } from './logic/trashView'
 // 首页快速访问 / 文件夹底纹（docs/60 §6，T-05）：增删移 / 查重 / key 命名空间都是纯函数，
 // store 只负责"取当前 settings → 调纯函数 → 走 saveSettings 落档"这一条窄通道。
@@ -1781,6 +1783,19 @@ interface VaultState {
   packageConflict: PackageConflictState
   /** 单行中文错误（坏包 / 导出失败），null = 无错误 */
   packageError: string | null
+
+  // ── V1.5 T02：F03 选款清单 / F09 主色缓存 / F04 项目已用 ──────────────
+  /** F09 主色缓存（按 assetId 索引；由 color:getCache 加载，绝不写进 colorTags） */
+  dominantColors: Record<string, DominantColorFeature>
+  setDominantColors: (entries: Record<string, DominantColorFeature>) => void
+  /** F03 选款清单弹窗的资产 id 集合；null = 关闭 */
+  selectionListIds: string[] | null
+  openSelectionListDialog: (ids: string[]) => void
+  closeSelectionListDialog: () => void
+  /** F04 首页钉选卡右键「查看本项目已用素材」的预览/打包态 */
+  projectUsedView: { pinId: string; projectFolder: string } | null
+  openProjectUsedView: (pinId: string, projectFolder?: string) => void
+  closeProjectUsedView: () => void
 
   /** 打开打包弹窗（重置上一次的裁决状态） */
   openPackageDialog: () => void
@@ -3605,6 +3620,9 @@ export const useVault = create<VaultState>((set, get) => ({
   packagePath: null,
   packageConflict: { ...INITIAL_PACKAGE_CONFLICT_STATE },
   packageError: null,
+  dominantColors: {},
+  selectionListIds: null,
+  projectUsedView: null,
 
   async init() {
     // 重入闸门（见模块级 `initInFlight` 注释）：正在跑的这一次未结束前，第二次调用直接返回。
@@ -6494,6 +6512,16 @@ export const useVault = create<VaultState>((set, get) => ({
     await get().saveSettings({ homeFolderWallpaper: wallpaperMapPatch(current, key, fileName) })
   },
 
+  // ── V1.5 T02：F03 / F09 / F04 ─────────────────────────────────────────
+  setDominantColors: (entries) => set({ dominantColors: entries }),
+  openSelectionListDialog: (ids) => {
+    if (!Array.isArray(ids) || ids.length === 0) return
+    set({ selectionListIds: [...ids] })
+  },
+  closeSelectionListDialog: () => set({ selectionListIds: null }),
+  openProjectUsedView: (pinId, projectFolder) => set({ projectUsedView: { pinId, projectFolder: projectFolder ?? '' } }),
+  closeProjectUsedView: () => set({ projectUsedView: null }),
+
   // ── 一键打包（docs/58 T4）──────────────────────────────────────────────
   // 导出：库快照 → 包格式契约 → 主进程流式写包；失败一律不抛到 UI，只写单行中文。
   openPackageDialog: () =>
@@ -7643,16 +7671,18 @@ export function useVisibleAssets(): Asset[] {
   const filters = useVault((s) => s.filters)
   // 视图决定软删记录的归属：'trash' 只看已删，'assets' 只看未删（唯一过滤点在 matchesFilters）
   const libraryView = useVault((s) => s.libraryView)
+  // F09 主色自动筛选（与手工 colorTags 完全分离；未启用时不产生额外开销）
+  const dominantColors = useVault((s) => s.dominantColors)
   /**
    * 0.6.0 大库性能：`applyFilters` 是纯函数，但**每次 render 都会重跑一遍**。
    * 1 万条资产实测 2.6ms / 次，而选中、hover、开弹窗都会触发 render（App 与 AssetGrid
    * 各订阅一次）—— 一次点击就白烧 5ms 以上，滚起来更明显。
-   * 依赖只有这三个引用（`setFilter` 每次造新对象，其余动作不动 filters），memo 命中率高。
    */
-  return useMemo(
-    () => applyFilters(assets, filters, libraryView),
-    [assets, filters, libraryView]
-  )
+  return useMemo(() => {
+    const base = applyFilters(assets, filters, libraryView)
+    if (filters.dominantColorFamily === null) return base
+    return filterByDominantColor(base, filters.dominantColorFamily, dominantColors as DominantColorCache).visible
+  }, [assets, filters, libraryView, dominantColors])
 }
 
 /** 当前遗留布局资产数（设置页显示 / 迁移前预检用） */

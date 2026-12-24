@@ -7,6 +7,7 @@ import { baseNameOf, composeRelFolder, dedupeKeyOf, zhimoIdFromSources } from '.
 import { parseSkpVersion, SKP_HEAD_BYTES } from '../shared/skpVersion'
 import { parseMaterialMetaJsonText } from './materialMeta'
 import { isLibraryTrashName } from './trash'
+import { isUsedSidecar } from '../shared/usedVocabulary'
 // 图片宽高采集与导入侧**共用一份实现**（只读文件头、失败静默，见 importer.fillImageSizes）
 import { fillImageSizes } from './importer'
 import type {
@@ -217,6 +218,11 @@ export async function rescanLibrary(libraryDir: string, opts?: RescanOptions): P
 
           const files: AssetFile[] = []
           await walkFiles(folder, folder, files)
+          // F04 侧车第二道防线（walkFiles 已排除一次）：即使将来 walkFiles 改了口径，
+          // 重扫也绝不会因 `.idbox-used.json` 产出资产或把它写进 files[]（docs/76 §3.2:123）
+          for (let i = files.length - 1; i >= 0; i--) {
+            if (isUsedSidecar(files[i]!.name)) files.splice(i, 1)
+          }
           if (files.length === 0) continue // 空目录不产出资产
           // 0.6.0 分辨率筛选：重扫是**旧资产补齐 w/h 的唯一通道**（导入时才会采集）。
           // 与 importer 共用同一份 `fillImageSizes`（只读文件头、失败静默）。

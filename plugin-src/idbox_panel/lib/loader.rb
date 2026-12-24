@@ -463,7 +463,18 @@ module IDBoxPanel
       #    （定义已进模型，用户可以自己拖入，见 place 的方法注释）。
       # ⚠️ 静默忽略写入失败：统计是附属行为，绝不能打断「插入模型」这个主流程。
       record_usage(record)
+      # F04 项目级已用词表（V1.5 用户定案）：与全局计数通道并列，失败静默、绝不打断插入。
+      record_project_usage(record, model, manifest)
       result(true, nil, Messages.insert_ok(record['name']))
+    end
+
+    # F04 项目级已用侧车（`lib/project_usage.rb`，加载序 9）。
+    # 同 `record_usage` 一样加 `defined?` 守卫：离线冒烟脚本可能只加载部分 lib。
+    def record_project_usage(record, model, manifest)
+      return false unless defined?(ProjectUsage)
+      ProjectUsage.record_insert(record, model, manifest)
+    rescue StandardError
+      false
     end
 
     # 使用统计（`lib/usage_log.rb`）。

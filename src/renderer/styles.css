@@ -1211,3 +1211,197 @@
     transition: none;
   }
 }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+ * V1.5 T02：F03 选款清单弹窗 / F04 项目已用预览 / F09 主色 chip / VisualDropZone 壳
+ * 全部走主题 token，零系统默认控件，不引入硬编码主题色
+ * ───────────────────────────────────────────────────────────────────────────── */
+.sl-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.sl-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.sl-label {
+  width: 68px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+.sl-input {
+  flex: 1;
+  min-width: 180px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-elevated, var(--surface-card));
+  color: var(--text-primary);
+}
+.sl-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sl-chip {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.sl-chip:hover {
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+.sl-chip.is-active {
+  background: var(--accent-soft, var(--surface-elevated));
+  color: var(--accent-text, var(--accent));
+  border-color: var(--accent);
+}
+.sl-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.sl-preview {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.sl-preview-scroll {
+  max-height: 320px;
+  overflow: auto;
+}
+.sl-preview-head {
+  padding: 8px 10px;
+  background: var(--surface-elevated, var(--surface-card));
+  color: var(--text-secondary);
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sl-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--text-muted);
+}
+.sl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.sl-table th,
+.sl-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+.sl-table th {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.sl-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+.sl-color-anchor {
+  position: relative;
+}
+.sl-color-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 320px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-card);
+  box-shadow: var(--shadow-modal);
+}
+
+.vdz-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-card);
+  color: var(--text-primary);
+}
+.vdz-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+}
+.vdz-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.vdz-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+  overflow: hidden;
+}
+.vdz-preview {
+  max-width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+}
+.vdz-placeholder,
+.vdz-filename,
+.vdz-note {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.vdz-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* 自绘复选框方框（禁原生 input[type=checkbox]） */
+.sl-check-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+}
+.sl-check-box.is-checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}

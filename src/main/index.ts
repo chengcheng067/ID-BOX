@@ -232,6 +232,35 @@ import {
   renameAssetFolder
 } from './importer'
 import { createConflictGate } from './conflictGate'
+// ── V1.5 T02：F03 / F09 / F04 ────────────────────────────────────────────
+import {
+  defaultSelectionListPath,
+  exportSelectionList,
+  makeThumbDataUrlReader
+} from './selectionListExport'
+import { createDominantColorIndex, extractReferenceColor, type DominantColorIndex } from './color/colorIndex'
+import { loadNativeImageFactory } from './color/dominantColor'
+import { writeProjectFoldersMirror } from './projectRegistry'
+import { collectProjectUsed } from './projectUsed'
+import {
+  cancelProjectUsedExport,
+  currentProjectUsedExportGen,
+  writeProjectUsedExport
+} from './projectUsedExport'
+import { parseThumbFileName } from '../shared/thumb'
+import type {
+  ColorExtractReferencePayload,
+  ColorGetCacheResult,
+  ColorIndexPausePayload,
+  ColorIndexProgressPayload,
+  ProjectUsedCollectPayload,
+  ProjectUsedCollectResult,
+  ProjectUsedExportPayload,
+  ProjectUsedExportPickPayload,
+  ProjectUsedExportResult,
+  SelectionListExportPayload,
+  SelectionListExportResult
+} from '../shared/ipc'
 
 /**
  * HDR 预览缓存目录（0.6.5）：`<userData>/hdr-cache`。
@@ -314,6 +343,8 @@ let tray: Tray | null = null
 let backgroundHold = false
 let settings: Settings = { ...DEFAULT_SETTINGS }
 const watcher = new ArchiveWatcher()
+/** F09 后台主色索引器（L0 无扩展包即可运行；见 `color/colorIndex.ts`） */
+let colorIndex: DominantColorIndex | null = null
 
 // ── 2026-12 授权系统（v1.4）运行时状态 ─────────────────────────────────
 //
@@ -1586,6 +1617,8 @@ function bootstrap(): void {
 
   app.whenReady().then(async () => {
     settings = await loadSettings()
+    // F04：启动即原子刷新插件只读项目文件夹镜像（deny-by-default；不影响主流程）
+    void writeProjectFoldersMirror(app.getPath('appData'), settings.homePinnedFolders)
     // 设置到手后校正日志级别（「记录详细日志」开关）
     setVerboseLogging(settings.verboseLogging)
     // TODO-15 T01 · docs/67 §1.3：拆掉默认应用菜单（Windows 的 Ctrl+W = 关窗口）。
@@ -1644,6 +1677,9 @@ function bootstrap(): void {
     // SketchUp 插件「使用记录」回传（插入一次 = 用过一次）：独立 watcher + 存量扫描。
     // 同样放在 `createWindow()` 之后；与导出通道互不影响（见 `startInboxUsage` 头注）。
     startInboxUsage()
+
+    // F09：后台增量提取已缓存封面主色（零模型、L0 可用；失败静默不阻塞建窗）
+    void startColorIndexBackground()
 
     // ── 插件写盘排期器（docs/39 §2.2 / §6 A1）──────────────────────────────
     // 必须在 `createWindow()` 之后：渲染层的 `init()` 会在窗口加载后跑，它的启动上报
@@ -1858,6 +1894,8 @@ ipcMain.handle(IPC.setSettings, async (_e, patch: Partial<Settings>) => {
     ...safePatch
   })
   await saveSettings(settings)
+  // F04：每次 settings:set 原子刷新插件只读项目文件夹镜像（启动刷新之外的唯一触发点）
+  void writeProjectFoldersMirror(app.getPath('appData'), settings.homePinnedFolders)
   // 「记录详细日志」开关立即生效（无需重启）
   setVerboseLogging(settings.verboseLogging)
   logInfo('settings:updated', {
@@ -4697,3 +4735,137 @@ ipcMain.handle(IPC.logExport, async (): Promise<LogExportResult> => {
   }
 })
 
+// ── V1.5 T02（批次 1：F03 / F09 / F04）IPC 接线 ───────────────────────────
+// 铁律 `shared/ipc.ts:3`：每条通道在 shared/ipc.ts + preload/index.ts + main/index.ts 三处同改。
+// 全部 invoke **永不 reject**，失败统一 `{ ok:false, error }` 并 logError 带真实 reason。
+
+/** F09：后台增量提取已缓存封面主色（L0 无扩展包即可跑；可暂停/续跑，进度事件不弹模态框） */
+async function startColorIndexBackground(): Promise<void> {
+  try {
+    const idx = await createDominantColorIndex({
+      userDataDir: app.getPath('userData'),
+      thumbsDir: thumbsDir(),
+      nativeImageFactory: loadNativeImageFactory(),
+      onProgress: (ev: ColorIndexProgressPayload) => {
+        win?.webContents.send(IPC.colorIndexProgress, ev)
+      }
+    })
+    colorIndex = idx
+    const files = await listThumbFiles()
+    const covers = files
+      .map((f) => {
+        const parsed = parseThumbFileName(f.name)
+        return parsed ? { assetId: parsed.id, thumbFile: f.name, thumbSalt: parsed.salt } : null
+      })
+      .filter((c): c is { assetId: string; thumbFile: string; thumbSalt: string } => c !== null)
+    // 推出当前调用栈，不阻塞建窗
+    setTimeout(() => {
+      void idx.ensureCache(covers).then((r) => {
+        logInfo('color:index-background', { done: r.done, skipped: r.skipped, paused: r.paused })
+      }).catch((err) => logWarn('color:index-background-failed', err))
+    }, 0)
+  } catch (err) {
+    logWarn('color:index-init-failed', err)
+  }
+}
+
+/** F03：选款清单导出（HTML / CSV / PDF 同一渲染器） */
+ipcMain.handle(IPC.selectionExportList, async (_e, payload: SelectionListExportPayload): Promise<SelectionListExportResult> => {
+  try {
+    const format = payload?.format ?? 'html'
+    return await exportSelectionList(payload, {
+      defaultPath: defaultSelectionListPath(app.getPath('downloads'), format, payload?.title),
+      coverDataUrlOf: makeThumbDataUrlReader(thumbsDir())
+    })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logError('selection:export-failed', err)
+    return { ok: false, error: message }
+  }
+})
+
+/** F04：按 pinId 白名单汇总本项目已用素材 */
+ipcMain.handle(IPC.projectUsedCollect, async (_e, payload: ProjectUsedCollectPayload): Promise<ProjectUsedCollectResult> => {
+  return collectProjectUsed(String(payload?.pinId ?? ''), {
+    libraryDir: settings.libraryDir,
+    appData: app.getPath('appData'),
+    pinFolders: settings.homePinnedFolders,
+    logWarn: (msg, ctx) => logWarn(msg, ctx)
+  })
+})
+
+/** F04：弹保存对话框定本项目包落点；默认名 */
+ipcMain.handle(IPC.projectUsedExportPick, async (_e, payload: ProjectUsedExportPickPayload): Promise<string | null> => {
+  const options: Electron.SaveDialogOptions = {
+    title: '打包本项目已用素材',
+    defaultPath: path.join(app.getPath('downloads'), String(payload?.defaultName ?? 'IDBOX-ProjectUsed.zip')),
+    filters: [{ name: 'ID BOX 项目素材包', extensions: ['zip'] }]
+  }
+  const r = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options)
+  if (r.canceled || !r.filePath) return null
+  return r.filePath.toLowerCase().endsWith('.zip') ? r.filePath : `${r.filePath}.zip`
+})
+
+/** F04：流式 ZIP64 打包本项目已用素材 */
+ipcMain.handle(IPC.projectUsedExport, async (_e, payload: ProjectUsedExportPayload): Promise<ProjectUsedExportResult> => {
+  try {
+    return await writeProjectUsedExport(payload, {
+      libraryDir: settings.libraryDir,
+      appData: app.getPath('appData'),
+      pinFolders: settings.homePinnedFolders,
+      onProgress: (ev) => win?.webContents.send(IPC.projectUsedExportProgress, ev)
+    })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logError('projectUsed:export-failed', err, { destPath: payload?.destPath })
+    return { ok: false, error: message }
+  }
+})
+
+ipcMain.on(IPC.projectUsedExportCancel, () => {
+  cancelProjectUsedExport()
+  logInfo('projectUsed:export-cancel', { gen: currentProjectUsedExportGen() })
+})
+
+/** F09：参考图主色提取 */
+ipcMain.handle(IPC.colorExtractFromReference, async (_e, payload: ColorExtractReferencePayload) => {
+  try {
+    return await extractReferenceColor(payload, { nativeImageFactory: loadNativeImageFactory() })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    logError('color:extract-failed', err)
+    return { ok: false, error: message }
+  }
+})
+
+/** F09：读取主色缓存与统计 */
+ipcMain.handle(IPC.colorGetCache, async (): Promise<ColorGetCacheResult> => {
+  try {
+    if (!colorIndex) {
+      colorIndex = await createDominantColorIndex({
+        userDataDir: app.getPath('userData'),
+        thumbsDir: thumbsDir(),
+        nativeImageFactory: loadNativeImageFactory(),
+        onProgress: (ev: ColorIndexProgressPayload) => win?.webContents.send(IPC.colorIndexProgress, ev)
+      })
+    }
+    return colorIndex.getCache()
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+})
+
+/** F09：暂停 / 续跑后台索引 */
+ipcMain.handle(IPC.colorIndexPause, async (_e, payload: ColorIndexPausePayload) => {
+  const paused = payload?.pause === true
+  if (!colorIndex) {
+    colorIndex = await createDominantColorIndex({
+      userDataDir: app.getPath('userData'),
+      thumbsDir: thumbsDir(),
+      nativeImageFactory: loadNativeImageFactory(),
+      onProgress: (ev: ColorIndexProgressPayload) => win?.webContents.send(IPC.colorIndexProgress, ev)
+    })
+  }
+  colorIndex.setPaused(paused)
+  return { ok: true as const, paused }
+})

@@ -194,6 +194,8 @@ export interface AssetMenuActions {
    * 单选 / 多选都交给那个弹窗（它本来就支持 N 条 + 预览表 + 冲突禁用）。
    */
   onRename: () => void
+  /** F03「导出选款清单…」：复用多选浮动条同款弹窗（可选，旧测试构造 actions 时不强制） */
+  onExportList?: () => void
   /** 「打开文件位置」：other 的第一项 **与**「复制 / 定位」簇里那一项共用（应绑 reveal） */
   onReveal: () => void
   /** 「更换封面…」（应打开既有 CoverPicker） */
@@ -337,6 +339,13 @@ export function assetMenuItems(
       icon: MENU_ICON.pencil,
       onClick: actions.onRename
     })
+    if (actions.onExportList) {
+      items.push({
+        label: '导出选款清单…',
+        icon: MENU_ICON.image,
+        onClick: actions.onExportList
+      })
+    }
   }
 
   /* ③ 更换封面（单选；多选时灰掉 —— CoverPicker 一次只服务一个资产） */
@@ -670,6 +679,8 @@ export interface HomePinnedMenuActions {
   onMoveRight: () => void
   onSetWallpaper: () => void
   onClearWallpaper: () => void
+  /** F04「查看本项目已用素材」：打开预览/打包弹窗，不新增侧栏导航节点 */
+  onViewUsed?: () => void
   /** 「从快速访问移除」：只删 Settings 键，绝不删磁盘目录 */
   onRemove: () => void
   /** 端点禁用态（`pinnedMoveBounds` 的真值表） */
@@ -690,6 +701,9 @@ export function homePinnedMenuItems(actions: HomePinnedMenuActions): ContextMenu
       onClick: actions.onOpenInNewTab
     },
     { label: '在资源管理器中打开', icon: MENU_ICON.external, onClick: actions.onOpen },
+    ...(actions.onViewUsed
+      ? [{ label: '查看本项目已用素材', icon: MENU_ICON.folder, onClick: actions.onViewUsed }]
+      : []),
     'separator',
     {
       label: '左移',

@@ -9,6 +9,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_CONCURRENCY, IMAGE_IMPORT_EXTS, importPaths, type ImportDeps } from '../src/main/importer'
+import { IMAGE_FILE_EXTS } from '../src/shared/imageExts'
 import type { ArchiveDisposal, Asset, ImportEvent } from '../src/shared/types'
 
 const tmpRoots: string[] = []
@@ -153,8 +154,10 @@ describe('importPaths — 单张图片直导（任务 2）', () => {
     for (const ext of ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tif', 'tiff', 'gif', 'JPG', 'PNG']) {
       expect(IMAGE_IMPORT_EXTS.has(ext.toLowerCase())).toBe(true)
     }
-    // 非白名单（psd 走压缩包/文件夹链路的归档语义，不在单图直导内）
-    expect(IMAGE_IMPORT_EXTS.has('psd')).toBe(false)
+    // V1.5 F02（TODO-14）：psd 等 5 个贴图格式已进**导入**白名单，但仍绝不进
+    // 材质球兜底取图白名单 IMAGE_FILE_EXTS（docs/75 §2 F02:133-135）
+    expect(IMAGE_IMPORT_EXTS.has('psd')).toBe(true)
+    expect(IMAGE_FILE_EXTS.has('psd')).toBe(false)
     expect(IMAGE_IMPORT_EXTS.has('zip')).toBe(false)
   })
 })

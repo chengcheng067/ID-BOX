@@ -49,7 +49,7 @@ const TAB_SUB_BLOCK = between(SETTINGS_SRC, 'const TAB_SUB:', 'type SyncPluginCa
 const CARDS_BLOCK = between(
   SETTINGS_SRC,
   'const SYNC_PLUGIN_CARDS:',
-  '/**\n * 反馈卡里的 GitHub Issue 入口。'
+  '/**\n * SketchUp 卡第二行摘要'
 )
 /** 内容区**逐字边界**：起于 `syncPluginsTab` 定义，止于下一个 tab 之外的注释。 */
 const SYNC_BLOCK = between(

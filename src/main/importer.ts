@@ -71,10 +71,19 @@ export const DEFAULT_CONCURRENCY = 3
  * 「JPG 格式或 PNG 格式的贴图是没有办法拖进来的」）。
  * 命中 → 不走解压链路，直接归档为独立 `kind='texture'` 资产。
  *
- * 表本体已上移到 `shared/imageExts.ts`（反馈 4 起 renderer 的材质球兜底也要读它），
- * 这里保留原导出名做**纯别名**，既有调用方（含单测 `importerSingleImage.test.ts`）零改动。
+ * ⚠️ V1.5 F02（TODO-14）：`IMAGE_IMPORT_EXTS` 从此**脱离** `IMAGE_FILE_EXTS` 别名，
+ * 单独增加 `.psd/.tga/.svg/.dds/.jfif` 5 个可直导贴图格式，由 `kindOfExt(ext)` 驱动分流。
+ * **`IMAGE_FILE_EXTS` 逐字不改**（`shared/imageExts.ts` 是材质球兜底取图白名单，
+ * 把 `.tga/.psd` 加进去会让它们被当 albedo 贴到球上，见 `docs/25:2535`）。
  */
-export const IMAGE_IMPORT_EXTS: ReadonlySet<string> = IMAGE_FILE_EXTS
+export const IMAGE_IMPORT_EXTS: ReadonlySet<string> = new Set([
+  ...IMAGE_FILE_EXTS,
+  'psd',
+  'tga',
+  'svg',
+  'dds',
+  'jfif'
+])
 
 export interface ImportDeps {
   libraryDir: string
@@ -790,22 +799,26 @@ async function importOne(src: string, deps: ImportDeps, batch: ImportBatch): Pro
   //    加进去会让 `Displacement.exr` 被当成 albedo 贴上球（见 `shared/hdrExts.ts` 头注）。
   if (!isDir) {
     const ext = path.extname(itemName).slice(1).toLowerCase()
-    if (IMAGE_IMPORT_EXTS.has(ext)) return importMediaOne(src, st, deps, 'texture', batch)
-    if (isHdrExt(ext)) {
-      // kind 复用 `shared/classify.ts` 的 ext→kind 唯一映射（hdr/exr → 'hdri'），
-      // 不在这里再写一张表（两处表必然漂移）。
-      return importMediaOne(src, st, deps, kindOfExt(ext), batch)
+    // V1.5 F02（TODO-14）：全部单文件分流由 `kindOfExt(ext)` 唯一驱动，
+    // 不再按零散白名单逐个 if 放行。`EXT_KIND` 里每一类都有明确归属，
+    // 只有 `kind === 'other'` 才进入下面的压缩包判定（docs/75 §2 F02:130-137）。
+    const extKind = kindOfExt(ext)
+
+    // texture：只在 `IMAGE_IMPORT_EXTS` 内的图片直导（含 11 个问题扩展名里的 5 个贴图格式）
+    if (extKind === 'texture' && IMAGE_IMPORT_EXTS.has(ext)) {
+      return importMediaOne(src, st, deps, 'texture', batch)
+    }
+    // hdri / material / d5a：与贴图同构的单文件直导（各自决定有无通用封面）
+    if (extKind === 'hdri' || extKind === 'material') {
+      return importMediaOne(src, st, deps, extKind, batch)
     }
     // 单文件模型（0.8.4）：孤零零一个 .skp / .max / .obj / .fbx …
     // 旧实现会掉进下面的 extractArchive 被判「不是压缩包」→ 用户拖进去像没反应。
     // 现在走 `importModelOne`：建资产文件夹 + **复制**（源工程文件原地不动）+ 补封面。
-    // kind 判定用同一张 EXT_KIND（含 40+ 模型扩展名），别在这里列白名单。
     //
     // ⚠️ 必须**同时**接受 `'cad'`（2026-10-29 CAD 大类拆出）：`.dwg` / `.dxf` 的单文件
     // 与模型单文件同构（独占文件夹、要拖进 CAD 软件），但要落 `CAD/` 而不是 `模型/`。
-    // 漏掉这一项 → 单个 `.dwg` 会掉进下面的 `extractArchive` → 报「不是压缩包」。
     // `importModelOne` 内部自己用 `kindOfExt(ext)` 算 kind，不写死 `'model'`。
-    const extKind = kindOfExt(ext)
 
     // ── D5A 整包存档（V1.0，docs/48 §5 / docs/46 §1.3 L1）───────────────
     //
@@ -1288,7 +1301,9 @@ async function importMediaOne(
    *  - emit 文案（HDR 说「正在读取 HDR…」）；
    *  - `panoramaNoteFromName` 的全景参数抄写（D5A 没有这回事）。
    */
-  const isCoverless = isHdr || kind === 'd5a'
+  // V1.5 F02：`.vismat/.mat/.mi/.sbsar/.ies/.matlib` 等材质预设没有通用预览图，
+  // 与 HDR/D5A 同档走中性占位封面，不产破图、不进 F01 视觉索引与 F06 聚类（docs/75 §2 F02:135）。
+  const isCoverless = isHdr || kind === 'd5a' || kind === 'material'
 
   // P0-3 空间预检（压缩包路径同款，必须早于 mkdir）
   const space = await checkSpaceFor(src, deps.libraryDir, {
@@ -1315,7 +1330,13 @@ async function importMediaOne(
     // ⚠️ 文案按 kind 分档。`.d5a` **不是**图片 —— 套用「正在读取图片…」会让用户在
     // 大包（样本 8 MB）导入慢时以为程序把存档当图在解码。
     // 注意这里用 `kind` 判、不用 `isCoverless`：后者含 HDR，文案要各说各的。
-    message: isHdr ? '正在读取 HDR…' : kind === 'd5a' ? '正在读取 D5A…' : '正在读取图片…'
+    message: isHdr
+      ? '正在读取 HDR…'
+      : kind === 'd5a'
+        ? '正在读取 D5A…'
+        : kind === 'material'
+          ? '正在读取材质预设…'
+          : '正在读取图片…'
   })
 
   const ext = path.extname(itemName).slice(1).toLowerCase()
@@ -1513,7 +1534,8 @@ async function importMediaOne(
     relFolder,
     // HDR / D5A 不做封面：`.hdr/.exr` 不能当 `<img>` 解码；`.d5a` 是 ZIP 存档、
     // 同样不是位图 —— 塞进去只会得到碎图。
-    // `pickCover` 也不参与（单文件路径不调它）→ HDR 走 `IconHdr`、D5A 走紫色占位。
+    // `pickCover` 也不参与（单文件路径不调它）→ HDR 走 `IconHdr`、D5A 走紫色占位、
+    // 材质预设走统一中性占位封面。
     cover: isCoverless ? undefined : itemName,
     coverSource: isCoverless ? 'placeholder' : 'named',
     thumbPath,
@@ -1565,13 +1587,15 @@ async function importMediaOne(
   const conflict = decision
     ? conflictNote(decision, decision.resolution, isDegradedOverwrite(decision, placement.replace))
     : undefined
+  // F02：材质预设单文件成功时给明确文案「已导入材质预设」，绝不报「不是压缩包」（docs/75 §2 F02:135）
+  const finalMessage = kind === 'material' && !message ? '已导入材质预设' : message
   deps.emit({
     item: src,
     itemName,
     status: 'done',
     asset,
     ...(conflict ? { conflict } : {}),
-    ...(message ? { message } : {})
+    ...(finalMessage ? { message: finalMessage } : {})
   })
   return asset
 }

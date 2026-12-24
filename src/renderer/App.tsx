@@ -61,6 +61,8 @@ import { NoticeToast } from './components/NoticeToast'
 import { BottomStackProvider } from './components/BottomStack'
 import { CategoryPicker } from './components/CategoryPicker'
 import { RenameDialog } from './components/RenameDialog'
+import { ProjectUsedDialog, SelectionListDialog } from './components/SelectionListDialog'
+import { COLOR_FAMILY_LABEL, COLOR_FAMILY_ORDER } from './logic/colorFilter'
 import { ColorTagPicker } from './components/MarkControls'
 import { canStage, stageController } from './logic/stageController'
 import { setMotionQuality } from './logic/motionProfile'
@@ -154,6 +156,7 @@ import {
   helpHintText,
   hiddenActiveFilterLabels,
   isAllViewActive,
+  isDominantColorViewKind,
   resolutionChipTitle,
   resolutionOptionsFor,
   resolutionPanelTitle,
@@ -1083,6 +1086,14 @@ export default function App() {
   // ── 中栏头（走查 v0.2.2 · 画布 2:79 / 深 2:356）：标题 = 当前最深一级筛选 ──
   const filters = useVault((s) => s.filters)
   const setFilter = useVault((s) => s.setFilter)
+  // V1.5 F03 / F04 弹窗态（由 store 持有，保证 Esc 层与多选入口一致）
+  const selectionListIds = useVault((s) => s.selectionListIds)
+  const closeSelectionListDialog = useVault((s) => s.closeSelectionListDialog)
+  const projectUsedView = useVault((s) => s.projectUsedView)
+  const openProjectUsedView = useVault((s) => s.openProjectUsedView)
+  const closeProjectUsedView = useVault((s) => s.closeProjectUsedView)
+  // V1.5 F09 主色（自动）chip 的本地浮层态
+  const [dominantColorOpen, setDominantColorOpen] = useState(false)
   /** 色标是「属性筛选」，而重复资产是「换视图」：点色标时退出重复视图（与侧栏旧行为一致） */
   const setDupOnly = useVault((s) => s.setDupOnly)
   /**
@@ -2087,6 +2098,7 @@ export default function App() {
                   folderWallpapers={stableHomeFolderWallpapers}
                   onOpenPinned={browseHomePinnedFolder}
                   onRevealPinned={openHomePinnedFolder}
+                  onViewUsed={(id) => openProjectUsedView(id)}
                   onOpenPinnedInNewTab={openHomePinnedInNewTab}
                   newTabBlocked={newTabBlocked}
                   onRemovePinned={removeHomePinned}
@@ -2324,6 +2336,53 @@ export default function App() {
                         >
                           色标{colorFilterActive ? ` ${filters.colorTags.length}` : ''}
                         </button>
+                      )}
+                      {/* V1.5 F09：主色（自动）——与手工色标并列的独立维度，绝不写进 colorTags。
+                          只在材质族视图开放（'all' 视图归一化时清成 null）；L0 无扩展包可用。 */}
+                      {isDominantColorViewKind(filters.kind) && (
+                        <div className="sl-color-anchor">
+                          <button
+                            type="button"
+                            className={`${filters.dominantColorFamily ? 'chip-accent' : 'chip-ghost'} shrink-0 ${
+                              trashMode ? 'cursor-not-allowed opacity-40' : ''
+                            }`}
+                            disabled={trashMode}
+                            title="按参考图/封面自动提取的主色系筛选材质（独立于手工色标）"
+                            onClick={() => setDominantColorOpen((v) => !v)}
+                          >
+                            主色（自动）{filters.dominantColorFamily ? ` ${COLOR_FAMILY_LABEL[filters.dominantColorFamily]}` : ''}
+                          </button>
+                          {dominantColorOpen && (
+                            <div className="sl-color-popover">
+                              <div className="sl-preview-head">主色系（自动提取，与手工色标分离）</div>
+                              <div className="sl-chips">
+                                {COLOR_FAMILY_ORDER.map((fam) => (
+                                  <button
+                                    key={fam}
+                                    type="button"
+                                    className={`sl-chip ${filters.dominantColorFamily === fam ? 'is-active' : ''}`}
+                                    onClick={() => {
+                                      setFilter({ dominantColorFamily: filters.dominantColorFamily === fam ? null : fam })
+                                      setDominantColorOpen(false)
+                                    }}
+                                  >
+                                    {COLOR_FAMILY_LABEL[fam]}
+                                  </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  className="sl-chip"
+                                  onClick={() => {
+                                    setFilter({ dominantColorFamily: null })
+                                    setDominantColorOpen(false)
+                                  }}
+                                >
+                                  清除
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       )}
                       {/* 风格（2026-10 用户反馈：「风格这个按钮应该是在体积、时间、分辨率、色标的
                           这个部分的顶栏，而不是在搜索旁边」→ 从顶栏搬到这一排）。
@@ -2934,6 +2993,14 @@ export default function App() {
       <ReclassifyDialog />
       {/* 0.6.0：批量重命名（模板 + 预览 + 失败回滚；只改文件夹名） */}
       <RenameDialog />
+      {/* V1.5 F03：选款清单（HTML / CSV / PDF 同一渲染器） */}
+      {selectionListIds && (
+        <SelectionListDialog ids={selectionListIds} onClose={closeSelectionListDialog} />
+      )}
+      {/* V1.5 F04：首页钉选卡右键「查看本项目已用素材」+ 流式打包（不新增侧栏导航节点） */}
+      {projectUsedView && (
+        <ProjectUsedDialog pinId={projectUsedView.pinId} onClose={closeProjectUsedView} />
+      )}
       {/* 0.6.5：HDR 预览（全景 + 小球 + 360° 滑块 + 拍照设为封面）。
           三处入口共用 store 的 `hdrPreviewAssetId`，全应用只挂这一个实例；
           关闭即卸载 → HdrScene 的 cleanup 会把 texture / pmrem / renderer / 上下文全 dispose。 */}

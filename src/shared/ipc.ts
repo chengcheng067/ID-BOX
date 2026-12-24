@@ -700,7 +700,30 @@ export const IPC = {
    *
    * 其它终止路径不需要发：用户自己答复时渲染层会主动清弹窗；渲染进程崩溃时已无接收方。
    */
-  closeAskExpired: 'app:closeAskExpired'
+  closeAskExpired: 'app:closeAskExpired',
+  // ── V1.5 T02（批次 1：F03 / F09 / F04）─────────────────────────────────
+  // 铁律 `ipc.ts:3`：每条必须同时出现在 shared/ipc.ts + preload/index.ts + main/index.ts。
+  // 全部 invoke 永不 reject，失败统一返回 `{ ok:false, error }` 并写日志。
+  /** F03：导出选款清单（HTML / CSV / PDF 同一渲染器） */
+  selectionExportList: 'selection:exportList',
+  /** F04：按 pinId 汇总本项目已用素材（只传 id，主进程从 settings 白名单解析路径） */
+  projectUsedCollect: 'projectUsed:collect',
+  /** F04：弹保存对话框定本项目包落点 */
+  projectUsedExportPick: 'projectUsed:exportPick',
+  /** F04：流式 ZIP64 写「明文目录 + 可选选款清单」 */
+  projectUsedExport: 'projectUsed:export',
+  /** F04 main → renderer on：打包进度（退订函数） */
+  projectUsedExportProgress: 'projectUsed:exportProgress',
+  /** F04 send：取消在途打包 */
+  projectUsedExportCancel: 'projectUsed:exportCancel',
+  /** F09：从参考图（file / buffer）提取主色系 */
+  colorExtractFromReference: 'color:extractFromReference',
+  /** F09：读取主色缓存与统计 */
+  colorGetCache: 'color:getCache',
+  /** F09：暂停 / 续跑后台主色增量索引 */
+  colorIndexPause: 'color:indexPause',
+  /** F09 main → renderer on：主色索引进度（退订函数） */
+  colorIndexProgress: 'color:indexProgress'
 } as const
 
 /**
@@ -1377,3 +1400,84 @@ export type {
   PackageResolution,
   PackageResolutions
 } from './packageFormat'
+
+import type { ColorFamily, ColorExtractResult, DominantColorFeature } from './visual'
+import type { SelectionListExportInput } from './selectionList'
+
+// ── V1.5 T02 载荷契约（F03 / F09 / F04）─────────────────────────────────────
+
+export type SelectionListExportPayload = SelectionListExportInput
+export type SelectionListExportResult =
+  | { ok: true; destPath: string }
+  | { ok: false; canceled: true }
+  | { ok: false; error: string }
+
+export interface ProjectUsedCollectPayload {
+  pinId: string
+}
+
+/** `projectUsed:collect` 的预览条目（与 `main/projectUsed.ts` 的 ProjectUsedAsset 逐字段一致） */
+export interface ProjectUsedAssetPayload {
+  assetId: string
+  name: string
+  relFolder: string
+  kind: string
+  format: string
+  size: number
+  files: string[]
+  skpCount: number
+  usedAt: string
+}
+
+export interface ProjectUsedCollectResult {
+  ok: boolean
+  projectFolder?: string
+  assets: ProjectUsedAssetPayload[]
+  skpCount: number
+  sidecarCount: number
+  ignored: Array<{ file: string; reason: string }>
+  error?: string
+}
+
+export interface ProjectUsedExportPickPayload {
+  defaultName: string
+}
+
+export interface ProjectUsedExportPayload {
+  pinId: string
+  destPath: string
+  includeList: boolean
+  listFormat?: 'html' | 'csv'
+}
+
+export interface ProjectUsedExportResult {
+  ok: boolean
+  canceled?: boolean
+  writtenFiles?: number
+  bytes?: number
+  error?: string
+}
+
+export interface ColorExtractReferencePayload {
+  source: 'file' | 'buffer'
+  path?: string
+  buffer?: Uint8Array
+}
+
+export type ColorExtractReferenceResult = ColorExtractResult
+
+export type ColorGetCacheResult =
+  | { ok: true; entries: Record<string, DominantColorFeature>; indexedCount: number; skippedCount: number }
+  | { ok: false; error: string }
+
+export interface ColorIndexPausePayload {
+  pause: boolean
+}
+
+export interface ColorIndexProgressPayload {
+  done: number
+  total: number
+  paused: boolean
+}
+
+export type { ColorFamily, DominantColorFeature }

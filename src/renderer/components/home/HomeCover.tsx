@@ -379,6 +379,8 @@ export function HomeCover(props: {
    * 管理器里操作的用户留一条路。双击不经过它。
    */
   onRevealPinned: (id: string) => void
+  /** F04 右键钉选卡「查看本项目已用素材」（可选，未传时不渲染该菜单项） */
+  onViewUsed?: (id: string) => void
   /**
    * 右键钉选卡「在新标签页打开」（TODO-15 T04 · docs/67 §3.1）：应用内新建浏览此
    * pin 根层的标签并激活（openTab 纯函数；上限 notice / no-pin 口径在 App 唯一
@@ -424,6 +426,7 @@ export function HomeCover(props: {
     folderWallpapers,
     onOpenPinned,
     onRevealPinned,
+    onViewUsed,
     onOpenPinnedInNewTab,
     newTabBlocked,
     onRemovePinned,
@@ -1172,6 +1175,7 @@ export function HomeCover(props: {
       onOpenInNewTab: () => onOpenPinnedInNewTab(menu.id),
       newTabBlocked,
       onOpen: () => onRevealPinned(menu.id),
+      onViewUsed: onViewUsed ? () => onViewUsed(menu.id) : undefined,
       onMoveLeft: () => onMovePinned(menu.id, -1),
       onMoveRight: () => onMovePinned(menu.id, 1),
       onSetWallpaper: () => onSetFolderWallpaper(key),
