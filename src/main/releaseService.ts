@@ -170,6 +170,12 @@ export interface FetchCloudReleaseOptions {
   rpcClient?: ReleaseRpcClient | null
   /** 结果里的 checkedAt（缺省 Date.now()；测试注入固定值） */
   now?: number
+  /**
+   * 本机激活码（可选，只读本地凭证）。后端的 `idbox_latest_releases(p_code)` 用它做
+   * 灰度白名单：带白名单的版本（`releases.target_codes`）只回给命中的码；
+   * 不传 / 未激活 → 只返回公开版，与旧客户端行为一致。
+   */
+  code?: string | null
 }
 
 /**
@@ -190,10 +196,14 @@ export async function fetchCloudRelease(
   const client = opts.rpcClient
   if (!client) return emptyInfo(current, checkedAt, 'network')
 
-  // 调后端 RPC 拿已发布版本列表
+  // 调后端 RPC 拿已发布版本列表；带上激活码（有就带）供后端做灰度白名单过滤
+  const licenseCode = typeof opts.code === 'string' ? opts.code.trim().toUpperCase() : ''
   let rows: unknown
   try {
-    const { data, error } = await client.database.rpc('idbox_latest_releases', {})
+    const { data, error } = await client.database.rpc(
+      'idbox_latest_releases',
+      licenseCode ? { p_code: licenseCode } : {}
+    )
     if (error) return emptyInfo(current, checkedAt, 'network')
     rows = data
   } catch {

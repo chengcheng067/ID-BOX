@@ -107,7 +107,7 @@ import {
 } from '../shared/types'
 import { loadSettings, normalizeSettings, saveSettings } from './settings'
 // 2026-12 授权系统（v1.4，机器码激活）：纯逻辑在 license.ts，接线在 licenseService.ts
-import { activate as licenseActivate, getSdkClient, localState, startupVerify, unbind as licenseUnbind, type LicenseState } from './licenseService'
+import { activate as licenseActivate, getSdkClient, localState, startupVerify, storedLicenseCode, unbind as licenseUnbind, type LicenseState } from './licenseService'
 import type { LicenseStateResult } from '../shared/ipc'
 
 /** 授权服务（避免与全局 activate/unbind 混淆，统一走这个对象）。 */
@@ -4626,7 +4626,8 @@ function checkUpdateWithCache(force: boolean): Promise<UpdateInfo> {
   if (updateInFlight) return updateInFlight
   const current = app.getVersion()
   // 2026-12 起切到 WorkBuddy 后端 releases 表（不再依赖 GitHub API）
-  updateInFlight = fetchCloudRelease({ current, rpcClient: getSdkClient() })
+  // 带本机激活码：后端 releases.target_codes 非空的灰度/内测版本只回给命中的码
+  updateInFlight = fetchCloudRelease({ current, rpcClient: getSdkClient(), code: storedLicenseCode() })
     .then((info) => {
       // 只缓存成功结论；失败留空 → 下次调用真的重试
       updateCache = info.error === null ? info : null

@@ -101,6 +101,16 @@ function readCredential(): LicenseCredential | null {
   }
 }
 
+/**
+ * 本机激活码（只读本地 `license.json`，不联网）。
+ * 用途：更新检查时随 RPC 上报，后端按 `target_codes` 白名单决定是否把灰度/内测版本
+ * 推给这台机器；未激活 / 无凭证 → null（行为与旧客户端一致，只拿到公开版）。
+ */
+export function storedLicenseCode(): string | null {
+  const cred = readCredential()
+  return cred ? cred.code : null
+}
+
 function writeCredential(cred: LicenseCredential): void {
   try {
     fs.writeFileSync(credPath(), JSON.stringify(cred, null, 2), 'utf-8')
