@@ -60,7 +60,7 @@ module IDBoxPanel
     ATTRIBUTION_FILE = 'idbox_skp_attribution.json'.freeze
     ATOMIC_TRIES = 8
     SIDECAR_MAX_BYTES = 1024 * 1024
-    PLUGIN_VERSION_FALLBACK = '1.3.0'.freeze
+    PLUGIN_VERSION_FALLBACK = '1.5.0'.freeze
 
     # path+mtime+size → skpFingerprint 内存缓存（避免每插必算 SHA256）
     @fingerprint_cache = {}

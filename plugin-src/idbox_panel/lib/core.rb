@@ -60,7 +60,7 @@ module IDBoxPanel
   # 变更记录尾部（2026-11-20 T-SORT）：排序从「点 chip 循环切换」改为「下拉浮层 + 独立 ↑↓ 方向
   #   按钮」，并移植主程序 sortAssets 的六键比较（含 usageScore 半衰期）。快照 records 新增
   #   4 个可选排序字段（size/importedAt/lastUsedAt/useCount，缺失为 nil）；与 package.json 同号。
-  PLUGIN_VERSION = '1.2.0'.freeze
+  PLUGIN_VERSION = '1.5.0'.freeze
   MANIFEST_FILE = 'manifest.json'.freeze
   INDEX_FILE = 'index.json'.freeze
   # 支持目录名 = 根 .rb 同名（去掉 .rb），docs/39 §4.2 硬要求
