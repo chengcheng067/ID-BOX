@@ -21,6 +21,10 @@ export default defineConfig({
         formats: ['cjs']
       }
     }
+    // T01（批次 0 POC 脚手架）：src/main/visual/{extension,preprocess,ortSession}.ts
+    // 仅作为 POC 独立骨架，尚未被 src/main/index.ts 引入，主入口 out/main/index.cjs 不变。
+    // POC 五条硬闸门通过后，T03 才在此增 `worker` 独立打包入口并把 ORT 放进可选扩展包构建链，
+    // 主包 dependencies / extraResources 始终不变（88.6 MB 体积红线）。
   },
   preload: {
     plugins: [externalizeDepsPlugin()],
